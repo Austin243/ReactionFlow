@@ -903,12 +903,16 @@ def _refine_step(
             for image in images:
                 image.calc = calculator
             try:
-                # The endpoints never move in the band, but ASE asks for their energies on every
-                # step; evaluate each once with this lease instead.
+                # The endpoints never move in the band, but ASE asks for their energies and
+                # forces (plus stress for SSNEB) on every step; evaluate each once with this
+                # lease instead.
                 for endpoint in (images[0], images[-1]):
-                    endpoint.calc = SinglePointCalculator(
-                        endpoint, energy=endpoint.get_potential_energy()
-                    )
+                    cached: dict[str, Any] = {}
+                    if setup.pressure_GPa is not None:
+                        cached["stress"] = endpoint.get_stress()
+                    cached["forces"] = endpoint.get_forces()
+                    cached["energy"] = endpoint.get_potential_energy()
+                    endpoint.calc = SinglePointCalculator(endpoint, **cached)
                 neb_converged = FIRE(band, logfile=None).run(
                     fmax=options.neb_fmax, steps=options.neb_steps
                 )
