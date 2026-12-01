@@ -63,7 +63,10 @@ def confidence(repeats: int) -> float:
 def rate(prefactor: float, barrier: float, kT: float) -> float:
     """Harmonic transition-state rate in 1/s."""
 
-    return prefactor * math.exp(-barrier / kT)
+    exponent = -barrier / kT
+    if exponent > 709.0:
+        return math.inf
+    return prefactor * math.exp(exponent)
 
 
 def in_window(barrier: float, lowest: float, config: AKMCConfig) -> bool:
@@ -89,12 +92,14 @@ def basin_escape(
     for state, transitions in rates.items():
         moves = [(target, value) for target, value in transitions if target != state]
         total = math.fsum(value for _, value in moves)
-        if not total > 0:
+        if not math.isfinite(total) or not total > 0:
             raise ValueError(f"basin state {state} has no way out")
         probabilities: dict[str, float] = {}
         for target, value in moves:
             probabilities[target] = probabilities.get(target, 0.0) + value / total
         branch[state], sojourn[state] = probabilities, 1.0 / total
+        if not math.isfinite(sojourn[state]):
+            raise OverflowError(f"escape time overflowed for basin state {state}")
     for eliminated in [state for state in rates if state != entry]:
         onward, held = branch.pop(eliminated), sojourn.pop(eliminated)
         for state, probabilities in branch.items():
@@ -108,21 +113,48 @@ def basin_escape(
             if back:
                 # Returns to `state` repeat its visit; fold them in without forming 1 - back.
                 leave = math.fsum(probabilities.values())
-                if not leave > 0:
+                if not math.isfinite(leave) or not leave > 0:
                     raise ValueError(f"basin state {state} has no way out")
                 sojourn[state] /= leave
                 for target in probabilities:
                     probabilities[target] /= leave
+            if not math.isfinite(sojourn[state]):
+                raise OverflowError(f"escape time overflowed for basin state {state}")
     exits = branch[entry]
     if not exits:
         raise ValueError(f"no exit is reachable from {entry}")
+    if not math.isfinite(sojourn[entry]) or sojourn[entry] <= 0:
+        raise OverflowError(f"escape time overflowed for basin state {entry}")
     return dict(exits), sojourn[entry]
+
+
+def kmc_step_from_weights(
+    weights: list[float], mean_time: float, seed: list[int]
+) -> tuple[int, float]:
+    """Pick one process proportional to positive finite weights and draw an exponential wait."""
+
+    if not weights or any(not math.isfinite(value) or value < 0 for value in weights):
+        raise ValueError("KMC weights must be finite and non-negative")
+    cumulative = np.cumsum(weights, dtype=float)
+    total = float(cumulative[-1])
+    if not math.isfinite(total) or not total > 0:
+        raise ValueError("KMC weights must have a positive finite sum")
+    if not math.isfinite(mean_time) or not mean_time > 0:
+        raise OverflowError("KMC mean escape time is not finite and positive")
+    pick, wait = np.random.default_rng(seed).random(2)
+    index = int(np.searchsorted(cumulative, pick * total, side="right"))
+    dt = -math.log(1.0 - float(wait)) * mean_time
+    if not math.isfinite(dt):
+        raise OverflowError("KMC time step overflowed float64")
+    return min(index, len(weights) - 1), dt
 
 
 def kmc_step(rates: list[float], seed: list[int]) -> tuple[int, float]:
     """Pick one process with probability proportional to its rate; return it and the time step."""
 
-    pick, wait = np.random.default_rng(seed).random(2)
-    cumulative = np.cumsum(rates)
-    index = int(np.searchsorted(cumulative, pick * cumulative[-1], side="right"))
-    return min(index, len(rates) - 1), -math.log(1.0 - wait) / float(cumulative[-1])
+    if not rates or any(not math.isfinite(value) or value < 0 for value in rates):
+        raise ValueError("KMC rates must be finite and non-negative")
+    total = math.fsum(rates)
+    if not math.isfinite(total) or not total > 0:
+        raise ValueError("KMC rates must have a positive finite sum")
+    return kmc_step_from_weights(rates, 1.0 / total, seed)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import json
 from typing import ClassVar
 
@@ -261,3 +262,27 @@ def test_md_mode_is_optional_and_explicit_md_keeps_validation_output(tmp_path, c
     assert CampaignConfig.load(path) == legacy
     assert main(["validate", str(path)]) == 0
     assert json.loads(capsys.readouterr().out) == original
+
+
+def test_lock_contention_and_bad_rank_keep_last_error_and_eon_output_flushes(tmp_path):
+    path = campaign(tmp_path)
+    root = tmp_path / "runs"
+    root.mkdir()
+    last_error = root / "last-error.json"
+    saved = json.dumps({"error": "RuntimeError: previous run failed"}) + "\n"
+    last_error.write_text(saved)
+
+    with pytest.raises(IndexError):
+        main(["run", str(path), "--index", "1"])
+    assert last_error.read_text() == saved
+
+    with (root / ".search.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match="another process"):
+            main(["run", str(path), "--index", "0"])
+    assert last_error.read_text() == saved
+
+    log = tmp_path / "eon.log"
+    with search_cli._eon_output(log):
+        print("buffered line", end="")
+    assert "buffered line" in log.read_text()

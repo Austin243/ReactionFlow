@@ -309,16 +309,32 @@ def guided_push(
         # Each atom moves in proportion to the other's mass, and a fixed atom not at all.
         share = np.array([masses[j], masses[i]]) * ~fixed[[i, j]]
         share /= share.sum()
-        unit = vector / np.linalg.norm(vector)
-        mode[i] += sign * share[0] * unit
-        mode[j] -= sign * share[1] * unit
+        distance = float(np.linalg.norm(vector))
+        if distance > 0.0:
+            unit = vector / distance
+            mode[i] += sign * share[0] * unit
+            mode[j] -= sign * share[1] * unit
         push = "form" if sign > 0 else "break"
         records.append({"push": push, "atom_ids": [ids[i], ids[j]], "elements": elements(i, j)})
     positions = atoms.positions + settings.displace_size_A * mode
     free = np.flatnonzero(~fixed)
-    positions[free] += rng.normal(0.0, _JITTER_A / math.sqrt(3 * len(free)), (len(free), 3))
+    jitter = rng.normal(0.0, _JITTER_A / math.sqrt(3 * len(free)), (len(free), 3))
+    positions[free] += jitter
+    mode_norm = float(np.linalg.norm(mode))
+    if mode_norm < 1e-12:
+        # Paired pushes cancelled symmetrically (e.g. a free atom bridged between fixed atoms);
+        # start the dimer along the free-atom jitter rather than dividing by zero.
+        direction = np.zeros_like(mode)
+        direction[free] = jitter
+        direction_norm = float(np.linalg.norm(direction))
+        if direction_norm == 0.0:
+            direction[free[0], 0] = 1.0
+            direction_norm = 1.0
+        direction /= direction_norm
+    else:
+        direction = mode / mode_norm
     record = {"push": "together", "pairs": records} if guide["together"] else records[0]
-    return positions, mode / np.linalg.norm(mode), record
+    return positions, direction, record
 
 
 def _linked_sets(candidates: list[list[tuple[int, int]]]) -> list[tuple[tuple[int, int], ...]]:
@@ -333,10 +349,15 @@ def _linked_sets(candidates: list[list[tuple[int, int]]]) -> list[tuple[tuple[in
                 table.setdefault(atom, []).append(pair)
         touching.append(table)
     sets: dict[frozenset, tuple[tuple[int, int], ...]] = {}
+    seen: set[tuple[frozenset[tuple[int, int]], frozenset[int]]] = set()
 
     def grow(chosen: list[tuple[int, int]], left: frozenset) -> None:
+        key = (frozenset(chosen), left)
+        if key in seen:
+            return
+        seen.add(key)
         if not left:
-            sets.setdefault(frozenset(chosen), tuple(sorted(chosen)))
+            sets.setdefault(key[0], tuple(sorted(chosen)))
             return
         atoms = sorted({atom for pair in chosen for atom in pair})
         # A linked set can be built by adding, one at a time, pairs that touch those already in.
@@ -426,6 +447,40 @@ def _detector_contract(detector: BondDetectorConfig) -> dict[str, Any]:
     """Bond-distance settings that affect EON searches and labels, omitting MD persistence."""
 
     return {k: v for k, v in detector.to_dict().items() if k != "persistence_frames"}
+
+
+def _finite_result(result: ProcessResult) -> ProcessResult:
+    """Reject non-finite EON outputs as an ordinary failed search before JSON/store writes."""
+
+    scalars = (
+        result.reactant_energy,
+        result.saddle_energy,
+        result.product_energy,
+        result.prefactor,
+        result.reverse_prefactor,
+    )
+    if any(value is not None and not math.isfinite(value) for value in scalars):
+        return ProcessResult(
+            "failed", "EON returned non-finite energies or prefactors", metadata=result.metadata
+        )
+    if result.status == "good" and (
+        result.prefactor is None
+        or result.reverse_prefactor is None
+        or not (result.prefactor > 0 and result.reverse_prefactor > 0)
+    ):
+        return ProcessResult(
+            "failed", "EON returned non-positive prefactors", metadata=result.metadata
+        )
+    structures = [result.saddle, result.product, *(atoms for atoms, _ in result.minima)]
+    if any(atoms is not None and not np.isfinite(atoms.positions).all() for atoms in structures):
+        return ProcessResult(
+            "failed", "EON returned non-finite atomic positions", metadata=result.metadata
+        )
+    if any(not math.isfinite(value) for _, value in result.minima):
+        return ProcessResult(
+            "failed", "EON returned non-finite minimum energies", metadata=result.metadata
+        )
+    return result
 
 
 class EONBackend:
@@ -542,14 +597,25 @@ class EONBackend:
     def relax(self, atoms: Atoms) -> tuple[Atoms, float]:
         """Relax a starting structure with the optimizer the process searches use."""
 
+        self._failures.clear()
         source = canonical_copy(atoms)
         fixed = validate_start(source)
         parameters = self._parameters(seed=1, rotation=self.settings.rotation_for(source))
         matter, _ = self._matter(source, fixed, parameters)
         relaxed, converged = matter.relax()
+        self._raise_interrupt()
+        if self._failures:
+            raise RuntimeError(
+                "the model failed while relaxing the starting structure: "
+                f"{type(self._failures[0]).__name__}: {self._failures[0]}"
+            ) from self._failures[0]
         if not converged:
             raise ValueError("starting structure did not relax to a minimum")
-        return _moved(source, relaxed.positions), float(relaxed.potential_energy)
+        positions = np.asarray(relaxed.positions, dtype=float)
+        energy = float(relaxed.potential_energy)
+        if not np.isfinite(positions).all() or not math.isfinite(energy):
+            raise ValueError("starting structure relaxation returned non-finite values")
+        return _moved(source, positions), energy
 
     def _raise_interrupt(self) -> None:
         """Ctrl-C inside a model call, which EON's own code can take for a failed stage."""
@@ -588,7 +654,7 @@ class EONBackend:
         """
 
         self._failures.clear()
-        result = self._search(atoms, seed)
+        result = _finite_result(self._search(atoms, seed))
         self._raise_interrupt()
         if self._failures:
             self._check_model(atoms)
@@ -679,9 +745,14 @@ class EONBackend:
         # atoms into the cell, so the climb is taken by the minimum image.
         dimer = self._eon.ImprovedDimer(saddle, parameters, potential)
         climb, _ = find_mic(saddle.positions - source.positions, source.cell, source.pbc)
-        dimer.compute(saddle, np.ascontiguousarray(climb / np.linalg.norm(climb)))
-        axis = np.asarray(dimer.eigenvector).reshape(-1, 3)
-        axis /= np.linalg.norm(axis)
+        climb_norm = float(np.linalg.norm(climb))
+        initial_axis = climb / climb_norm if climb_norm > 1e-12 else mode
+        dimer.compute(saddle, np.ascontiguousarray(initial_axis))
+        axis = np.asarray(dimer.eigenvector, dtype=float).reshape(-1, 3)
+        axis_norm = float(np.linalg.norm(axis))
+        if not np.isfinite(axis).all() or axis_norm == 0.0:
+            return ProcessResult("failed", "Saddle mode is not finite", metadata=metadata)
+        axis /= axis_norm
         minima, converged = [], True
         for sign in (1, -1):
             side, _ = self._matter(source, fixed, parameters)
@@ -731,15 +802,25 @@ class EONBackend:
         parameters = self._parameters(seed=1, rotation=self.settings.rotation_for(first))
         fixed = validate_start(first)
         matters = [self._matter(atoms, fixed, parameters)[0] for atoms in (first, saddle, second)]
+        before = len(self._failures)
         try:
             # EON writes its Hessian and frequencies to the working directory.
             with tempfile.TemporaryDirectory() as work, contextlib.chdir(work):
                 values = tuple(float(v) for v in self._eon.get_prefactors(parameters, *matters))
         except Exception:
             self._raise_interrupt()
+            if len(self._failures) > before:
+                self._check_model(first)
             return None
+        self._raise_interrupt()
+        if len(self._failures) > before:
+            self._check_model(first)
         low, high = parameters.prefactor_min_value, parameters.prefactor_max_value
-        return values if all(low <= value <= high for value in values) else None
+        return (
+            values
+            if all(math.isfinite(value) and low <= value <= high for value in values)
+            else None
+        )
 
     def same(self, first: Atoms, first_energy: float, second: Atoms, second_energy: float) -> bool:
         """EON's structure comparison, after an energy check that needs no calculation."""

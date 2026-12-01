@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import math
 import os
 import sys
 import time
@@ -17,6 +19,7 @@ from typing import Any
 from ase import Atoms
 from ase.io import read
 
+from .._durable import ensure_directory, publish
 from ..campaign import AdapterSpec, TrajectorySpec, _reject_unknown
 from ..detection import BondDetectorConfig, canonical_copy
 from ..mlip import load_mlip_adapter
@@ -216,7 +219,13 @@ def search_status(campaign: SearchCampaign) -> dict[str, Any]:
                 "to": process["product"],
                 "barrier_eV": process["barrier_eV"],
                 "prefactor_s": process["prefactor_s"],
-                "rate_s": rate(process["prefactor_s"], process["barrier_eV"], config.kT),
+                "rate_s": (
+                    value
+                    if math.isfinite(
+                        value := rate(process["prefactor_s"], process["barrier_eV"], config.kT)
+                    )
+                    else None
+                ),
                 "in_window": process["id"] in kept,
                 "bonds": describe(process["bonds"]),
             }
@@ -284,11 +293,24 @@ def _eon_output(path: Path | None) -> Iterator[None]:
             try:
                 yield
             finally:
-                # EON writes its log from a background thread; let it finish first.
+                # Flush buffered Python output into the log before restoring stdout, and let
+                # EON's background log thread finish first.
+                sys.stdout.flush()
                 time.sleep(0.2)
                 os.dup2(saved, 1)
     finally:
         os.close(saved)
+
+
+def _check_unlocked(root: Path) -> None:
+    lock_path = root / ".search.lock"
+    if not lock_path.exists():
+        return
+    with lock_path.open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("another process is already writing this exploration") from None
 
 
 @contextmanager
@@ -301,9 +323,15 @@ def _keeping_last_error(root: Path) -> Iterator[None]:
     try:
         yield
     except Exception as error:
-        with suppress(OSError):
-            root.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"error": f"{type(error).__name__}: {error}"}) + "\n")
+        if "another process is already writing this exploration" not in str(error):
+            with suppress(OSError):
+                ensure_directory(root)
+                temporary = root / f".last-error.{os.getpid()}.json.tmp"
+                temporary.write_text(
+                    json.dumps({"error": f"{type(error).__name__}: {error}"}, allow_nan=False)
+                    + "\n"
+                )
+                publish(temporary, path)
         raise
 
 
@@ -326,9 +354,8 @@ def _validate(campaign: SearchCampaign) -> None:
 
 
 def _run(campaign: SearchCampaign, arguments: argparse.Namespace) -> None:
-    from ..cli import resolve_task_index, visible_gpu
+    from ..cli import visible_gpu
 
-    resolve_task_index(1, arguments.index)
     if campaign.require_gpu:
         visible_gpu()
     if arguments.download:
@@ -386,6 +413,10 @@ def handle_command(arguments: argparse.Namespace) -> int:
     elif command == "validate":
         _validate(campaign)
     else:
+        from ..cli import resolve_task_index
+
+        resolve_task_index(1, arguments.index)
+        _check_unlocked(campaign.output_root)
         with _keeping_last_error(campaign.output_root):
             _run(campaign, arguments)
     return 0
