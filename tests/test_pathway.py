@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
+from ase.constraints import FixAtoms
 from ase.io import write
 
 from reactionflow import (
@@ -897,3 +898,138 @@ def test_bond_classification_uses_minimum_images_and_inclusive_formation_thresho
     assert classify_bonds(atoms, detector_config) == ({(10, 20)}, set())
     atoms.positions[1, 0] = 0.9
     assert classify_bonds(atoms, detector_config) == (set(), {(10, 20)})
+
+
+def test_spectator_hysteresis_gap_stops_before_neb() -> None:
+    reactant = Atoms("H4", positions=[[0, 0, 0], [0.6, 0, 0], [0, 10, 0], [1.0, 10, 0]])
+    reactant.set_array("atom_id", np.arange(4))
+    product = reactant.copy()
+    product.positions[1, 0] = 1.6
+    candidate = ReactionCandidate(
+        reactant=reactant,
+        product=product,
+        atom_ids=(0, 1),
+        reactant_bonds=frozenset({(0, 1)}),
+        product_bonds=frozenset(),
+        reactant_frame=0,
+        product_frame=1,
+        observed_frame=2,
+        resolved=True,
+    )
+    stages: list[str] = []
+
+    @contextmanager
+    def provider(stage: str):
+        stages.append(stage)
+        yield SpectatorGap()
+
+    outcome = refine_pathway(
+        candidate,
+        calculator_provider=provider,
+        config=PathwayConfig(relax_fmax=1e-4, relax_steps=200),
+        detector_config=BondDetectorConfig(pair_thresholds={"H-H": (0.8, 1.2)}),
+    )
+
+    assert outcome.status == "unresolved"
+    assert "spectator" in outcome.message and "hysteresis gap" in outcome.message
+    assert stages == ["relax_reactant", "relax_product"]
+
+
+def test_check_saddle_clears_constraints_and_validates_pressure_inputs() -> None:
+    images = band(-1, 0, 1)
+    for image in images:
+        image.set_constraint(FixAtoms(indices=[0, 1]))
+
+    outcome = check_saddle(images, Saddle(), detector_config=SADDLE_BONDS)
+
+    assert outcome.status == "saddle_validated", outcome.message
+    assert outcome.connectivity is not None
+    assert outcome.connectivity.status == "connects_endpoints"
+    assert all(not image.constraints for image in outcome.images)
+    assert all(len(image.constraints) == 1 for image in images)
+
+    class Unused(Calculator):
+        implemented_properties: ClassVar[list[str]] = ["energy", "forces"]
+
+        def calculate(self, *_args, **_kwargs):
+            raise AssertionError("calculator should not be called on invalid inputs")
+
+    for bad_pressure in (True, np.nan, np.inf, "0.0"):
+        with pytest.raises(ValueError, match="pressure_GPa"):
+            check_saddle(
+                band(-1, 0, 1),
+                Unused(),
+                detector_config=SADDLE_BONDS,
+                pressure_GPa=bad_pressure,  # type: ignore[arg-type]
+            )
+
+    broken_cell = band(-1, 0, 1)
+    broken_cell[1].set_cell([0, 0, 0])
+    with pytest.raises(ValueError, match="full cell"):
+        check_saddle(broken_cell, Unused(), detector_config=SADDLE_BONDS, pressure_GPa=0.0)
+
+
+def test_unused_intermediate_frame_and_lookback_fallback_cell() -> None:
+    # A single-bond event skips unused intermediate frames between start and last.
+    spike = in_turn(2.5, 2.3)
+    spike.set_cell([30, 30, 30], scale_atoms=True)
+    saved = {0: in_turn(2.2, 2.3), 1: spike}
+    candidate = ReactionCandidate(
+        reactant=in_turn(2.8, 2.3),
+        product=in_turn(3.3, 2.3),
+        atom_ids=(0, 1),
+        reactant_bonds=frozenset({(0, 1)}),
+        product_bonds=frozenset(),
+        reactant_frame=2,
+        product_frame=3,
+        observed_frame=5,
+        resolved=True,
+    )
+    stages: list[str] = []
+
+    outcome = refine_pathway(
+        candidate,
+        calculator_provider=staged_provider(stages),
+        config=PathwayConfig(**STEP_CONFIG, reactant_lookback=10),
+        detector_config=IN_TURN_BONDS,
+        frames=saved,
+    )
+
+    assert outcome.status == "saddle_validated", outcome.message
+    assert outcome.frames == (0, 3)
+
+    # When lookback falls back to candidate.reactant, NVT keeps candidate.reactant's cell
+    # rather than the discarded lookback frame's cell.
+    earlier = in_turn(2.35, 3.3)
+    earlier.set_cell([20.2, 20.2, 20.2], scale_atoms=True)
+    fallback_stages: list[str] = []
+
+    fallback = refine_pathway(
+        candidate,
+        calculator_provider=staged_provider(fallback_stages),
+        config=PathwayConfig(**STEP_CONFIG, reactant_lookback=10),
+        detector_config=IN_TURN_BONDS,
+        frames={1: earlier},
+    )
+
+    assert fallback.status == "collapsed"
+    assert fallback.frames == (2, 3)
+    assert fallback_stages == ["relax_reactant", "relax_reactant", "relax_product"]
+    np.testing.assert_allclose(fallback.images[0].cell.array, candidate.reactant.cell.array)
+
+    # An incompatible lookback frame (cell change > limit) also falls back to candidate.reactant.
+    incompatible = in_turn(2.35, 2.3)
+    incompatible.set_cell([25.0, 25.0, 25.0], scale_atoms=False)
+    incompatible_stages: list[str] = []
+    fallback2 = refine_pathway(
+        candidate,
+        calculator_provider=staged_provider(incompatible_stages),
+        config=PathwayConfig(**STEP_CONFIG, reactant_lookback=10),
+        detector_config=IN_TURN_BONDS,
+        frames={1: incompatible},
+    )
+
+    assert fallback2.status == "collapsed"
+    assert fallback2.frames == (2, 3)
+    assert incompatible_stages == ["relax_reactant", "relax_product"]
+    np.testing.assert_allclose(fallback2.images[0].cell.array, candidate.reactant.cell.array)
