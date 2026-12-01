@@ -66,8 +66,8 @@ def _positive(kind: type = int, maximum: float = math.inf) -> Callable[[str], An
             value = kind(text)
         except ValueError:
             raise ValueError(f"{text!r} is not a {'whole ' * (kind is int)}number") from None
-        if not 0 < value <= maximum:
-            raise ValueError(f"use a positive number up to {maximum:g}")
+        if not math.isfinite(value) or not 0 < value <= maximum:
+            raise ValueError(f"use a positive finite number up to {maximum:g}")
         return value
 
     return parse
@@ -85,11 +85,19 @@ def _numbers(text: str, *, minimum: float | None = None, allow_none: bool = Fals
             parts = [float(part) for part in token.split(":")]
         except ValueError:
             raise ValueError(f"{token!r} is not a number") from None
+        if not all(math.isfinite(part) for part in parts):
+            raise ValueError("values must be finite")
         if len(parts) == 1:
             values.extend(parts)
         elif len(parts) == 3 and parts[2] > 0 and parts[1] >= parts[0]:
             start, stop, step = parts
-            count = math.floor((stop - start) / step + 1e-9) + 1
+            try:
+                span = (stop - start) / step
+                if not math.isfinite(span) or span > 10_000:
+                    raise OverflowError
+                count = math.floor(span + 1e-9) + 1
+            except OverflowError:
+                raise ValueError(f"{token!r}: range is too large") from None
             values.extend(round(start + i * step, 6) for i in range(count))
         else:
             raise ValueError(f"{token!r}: write one value or start:stop:step")
@@ -209,9 +217,15 @@ def _keywords(text: str) -> dict[str, Any]:
         if not separator or not key:
             raise ValueError(f"{token!r}: write key=value")
         try:
-            keywords[key] = json.loads(value)
+            parsed = json.loads(value)
         except ValueError:
             keywords[key] = value
+        else:
+            try:
+                json.dumps(parsed, allow_nan=False)
+            except ValueError:
+                raise ValueError(f"{token!r}: values must be finite") from None
+            keywords[key] = parsed
     return keywords
 
 
@@ -679,7 +693,7 @@ def _session(path: Path) -> int:
 
 
 def _relative_directory(text: str) -> str:
-    if os.path.isabs(text):
+    if os.path.isabs(text) or os.path.isabs(os.path.expanduser(text)):
         raise ValueError("give a directory relative to the campaign file")
     return text
 

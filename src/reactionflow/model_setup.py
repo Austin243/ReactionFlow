@@ -107,18 +107,18 @@ def install_and_prepare(
         dict.fromkeys(_PACKAGES[spec.factory] for spec in selected if spec.factory in _PACKAGES)
     )
     ani = "torchani==2.8.4" in packages
-    conflicts = []
+    conflicts: tuple[str, ...] = ()
     if "fairchem-core==2.23.0" in packages:  # backend_conflict has ruled out MACE and ANI-1xnr
-        conflicts = [("mace-torch", "0.3.16"), ("mace-torch", "0.3.15"), ("torchani", "2.8.4")]
+        conflicts = ("mace-torch", "torchani")
     elif ani or "mace-torch==0.3.16" in packages:
-        conflicts = [("fairchem-core", "2.23.0")]
-    for name, pinned in conflicts:
+        conflicts = ("fairchem-core",)
+    for name in conflicts:
         with suppress(PackageNotFoundError):
-            if version(name) == pinned:
-                raise ValueError(
-                    f"selected backends conflict with installed {name}=={pinned}; "
-                    "use a fresh Python environment to preserve the existing model setup"
-                )
+            installed = version(name)
+            raise ValueError(
+                f"selected backends conflict with installed {name}=={installed}; "
+                "use a fresh Python environment to preserve the existing model setup"
+            )
     if any(
         spec.factory == "reactionflow.adapters.mace:create_adapter"
         and spec.options.get("family") == "polar"

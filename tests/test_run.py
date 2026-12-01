@@ -880,3 +880,99 @@ def test_refine_after_md_keeps_its_queue_across_interruptions(tmp_path, monkeypa
     # refined once.
     assert leases.stages == ["md", *["relax_reactant", "relax_product", "neb"] * 3]
     assert (summary.phase, summary.generation, summary.pathways) == ("completed", 0, 3)
+
+
+def test_refine_after_md_drains_queue_when_resumed_at_total_steps(tmp_path) -> None:
+    config = run_config(observation_interval=1)
+    run = ReactionRun.create(tmp_path, config=config)
+    with pytest.raises(KeyboardInterrupt, match="scheduler interruption"):
+        run.run(
+            pair(0.65),
+            runtime_provider=ScriptedRuntimeProvider(
+                LeaseCounter(), script={1: 1.55, 2: 0.65}, interrupt_after_calls=2
+            ),
+            pathway_calculator_provider=LeaseCounter(),
+            total_steps=4,
+            refine_after_md=True,
+        )
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert (state["phase"], state["global_step"], len(state["pending_pathway_ids"])) == (
+        "running",
+        2,
+        2,
+    )
+
+    leases = LeaseCounter()
+    summary = ReactionRun.open(tmp_path).run(
+        runtime_provider=ScriptedRuntimeProvider(leases, script={}),
+        pathway_calculator_provider=leases,
+        total_steps=2,
+        refine_after_md=True,
+    )
+    assert (summary.phase, summary.global_step, summary.pathways) == ("completed", 2, 2)
+    assert leases.stages == ["md", *["relax_reactant", "relax_product", "neb"] * 2]
+
+
+def test_saved_frames_sorts_segments_numerically_and_ignores_non_numeric_dirs(tmp_path) -> None:
+    from ase.io.trajectory import Trajectory
+
+    run = ReactionRun.create(tmp_path, config=run_config())
+    (tmp_path / "segments/scratch").mkdir(parents=True)
+    with Trajectory(tmp_path / "segments/scratch/trajectory.traj", "w") as traj:
+        frame = pair(0.9)
+        frame.info["reactionflow_global_frame"] = 0
+        traj.write(frame)
+    for generation, x in ((2, 0.6), (10, 1.5)):
+        folder = tmp_path / f"segments/{generation}"
+        folder.mkdir(parents=True)
+        with Trajectory(folder / "trajectory.traj", "w") as traj:
+            frame = pair(x)
+            frame.info["reactionflow_global_frame"] = 0
+            traj.write(frame)
+
+    saved = run._saved_frames(0, 0)
+    assert saved[0].positions[1, 0] == pytest.approx(0.6)
+
+
+def test_status_isolates_malformed_results_without_counting_or_crashing_campaign(tmp_path) -> None:
+    loaded = CampaignConfig.load(pair_campaign(tmp_path, "bad", "good"))
+    run_pair(tmp_path / "runs/bad")
+    run_pair(tmp_path / "runs/good")
+
+    (bad_result,) = (tmp_path / "runs/bad/pathways").glob("*/result.json")
+    for payload in (
+        {"status": "saddle_validated"},
+        {"status": "saddle_validated", "barrier_eV": 0.1, "frequency_validation": {}},
+        {"status": "stepwise", "steps": [{}]},
+    ):
+        bad_result.write_text(json.dumps(payload), encoding="utf-8")
+        report = campaign_status(loaded)
+        rows = {row["trajectory"]: row for row in report["trajectories"]}
+        assert rows["bad"]["pathways"] == {}
+        assert "1 result file" in rows["bad"]["unreadable"]
+        assert rows["good"]["pathways"] == {"saddle_validated": 1}
+        assert len(report["reactions"]) == 1
+        assert report["reactions"][0]["trajectories"] == ["bad", "good"]
+        assert len(report["reactions"][0]["barriers_eV"]) == 1
+
+    # A corrupt step result must not be counted in pathways[status] before bond validation.
+    step_dir = bad_result.parent / "step-1"
+    step_dir.mkdir()
+    (step_dir / "result.json").write_text(
+        json.dumps(
+            {
+                "status": "saddle_validated",
+                "barrier_eV": 0.2,
+                "reactant_bonds": [[0]],
+                "product_bonds": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_result.write_text(
+        json.dumps({"status": "stepwise", "steps": [{"step": 1}]}), encoding="utf-8"
+    )
+    report = campaign_status(loaded)
+    rows = {row["trajectory"]: row for row in report["trajectories"]}
+    assert rows["bad"]["pathways"] == {"stepwise": 1}
+    assert "1 result file" in rows["bad"]["unreadable"]

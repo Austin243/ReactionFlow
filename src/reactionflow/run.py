@@ -550,7 +550,12 @@ class ReactionRun:
         """The saved observations from global frame ``first`` to ``last`` that are on disk."""
 
         frames: dict[int, Atoms] = {}
-        for path in sorted(self.root.glob("segments/*/trajectory.traj")):
+        segments = [
+            path
+            for path in self.root.glob("segments/*/trajectory.traj")
+            if path.parent.name.isdigit()
+        ]
+        for path in sorted(segments, key=lambda path: int(path.parent.name)):
             if path.stat().st_size == 0:
                 continue
             try:
@@ -670,10 +675,14 @@ class ReactionRun:
             if not np.isfinite(atoms.get_potential_energy()):
                 raise ValueError("the model returned a non-finite energy at the last checkpoint")
 
-    def _refine_due(self) -> bool:
+    def _refine_due(self, total_steps: int) -> bool:
         """Whether to refine now: the queue waits only for running MD under ``refine_after_md``."""
 
-        return bool(self._pending) and (self._phase != "running" or not self._refine_after_md)
+        return bool(self._pending) and (
+            self._phase != "running"
+            or not self._refine_after_md
+            or self._global_step >= total_steps
+        )
 
     def _complete(self) -> None:
         """Drain unresolved terminal candidates and mark the run complete."""
@@ -743,7 +752,7 @@ class ReactionRun:
                 stacklevel=2,
             )
 
-        if self._phase == "refining" or self._refine_due():
+        if self._phase == "refining" or self._refine_due(total_steps):
             # A reopened adapter has not checked its model against the saved MD state yet.
             # Verify before any pathway result can be published, including terminal work
             # that will never resume MD.
@@ -753,7 +762,7 @@ class ReactionRun:
         # as a runtime that this environment refuses to restore, leaves the last exact checkpoint
         # in place, so the run resumes once the cause is fixed.
         while self._phase != "completed":
-            if self._refine_due():
+            if self._refine_due(total_steps):
                 self._refine_pending(pathway_calculator_provider, pressure_GPa)
                 if self._pending:
                     # No barrier. If the model is gone, stop before it fails the rest of the queue.

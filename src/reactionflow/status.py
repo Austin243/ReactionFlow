@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import statistics
 from collections import Counter
 from contextlib import closing
 from dataclasses import replace
+from numbers import Integral, Real
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,76 @@ _CONVERGED = CONVERGED_STATUSES | {"ci_neb_converged"}
 
 def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _parse_bonds(raw: object, valid_ids: set[int] | None = None) -> frozenset[tuple[int, int]]:
+    if not isinstance(raw, list):
+        raise ValueError("bonds must be a list")
+    bonds: set[tuple[int, int]] = set()
+    for pair in raw:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("each bond must be a pair of atom IDs")
+        first, second = pair
+        if (
+            isinstance(first, bool)
+            or not isinstance(first, Integral)
+            or isinstance(second, bool)
+            or not isinstance(second, Integral)
+        ):
+            raise ValueError("bond atom IDs must be integers")
+        edge = (int(first), int(second))
+        if valid_ids is not None and (edge[0] not in valid_ids or edge[1] not in valid_ids):
+            raise ValueError("bond references unknown atom ID")
+        bonds.add(edge)
+    return frozenset(bonds)
+
+
+def _validate_candidate(candidate: ReactionCandidate) -> ReactionCandidate:
+    symbols = _symbols_by_id(candidate.reactant)
+    valid_ids = set(symbols)
+    if any(atom_id not in valid_ids for atom_id in candidate.atom_ids):
+        raise ValueError("candidate atom_ids reference unknown atom")
+    for bond in candidate.reactant_bonds | candidate.product_bonds:
+        if len(bond) != 2 or bond[0] not in valid_ids or bond[1] not in valid_ids:
+            raise ValueError("candidate bond references unknown atom")
+    return candidate
+
+
+def _validate_result(result: object, *, valid_ids: set[int] | None = None) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        raise ValueError("result must be a JSON object")
+    status = result.get("status")
+    if not isinstance(status, str) or not status:
+        raise ValueError("result status must be a non-empty string")
+    message = result.get("message")
+    if message is not None and not isinstance(message, str):
+        raise ValueError("result message must be a string or null")
+    for key in ("frequency_validation", "connectivity"):
+        section = result.get(key)
+        if section is not None and (
+            not isinstance(section, dict)
+            or not isinstance(section.get("status"), str)
+            or not section["status"]
+        ):
+            raise ValueError(f"result {key} must be an object with a status string")
+    if status == "saddle_validated":
+        barrier = result.get("barrier_eV")
+        if isinstance(barrier, bool) or not isinstance(barrier, Real) or not math.isfinite(barrier):
+            raise ValueError("validated saddle result must carry a finite barrier_eV")
+    steps = result.get("steps")
+    if steps is not None:
+        if not isinstance(steps, list):
+            raise ValueError("result steps must be a list")
+        for step in steps:
+            if not isinstance(step, dict):
+                raise ValueError("each step entry must be an object")
+            step_id = step.get("step")
+            if isinstance(step_id, bool) or not isinstance(step_id, Integral) or step_id < 1:
+                raise ValueError("step entry must name a positive integer step")
+    if valid_ids is not None:
+        _parse_bonds(result.get("reactant_bonds"), valid_ids)
+        _parse_bonds(result.get("product_bonds"), valid_ids)
+    return result
 
 
 def _occurrences(root: Path) -> list[sqlite3.Row]:
@@ -108,7 +180,7 @@ def _trajectory(root: Path, row: dict[str, Any]) -> list[tuple[Any, ...]]:
         name = occurrence["bundle"]
         if name not in read:
             try:
-                read[name] = _read_bundle(root / name)[1]
+                read[name] = _validate_candidate(_read_bundle(root / name)[1])
             except Exception:
                 read[name] = None
                 lost_bundles.add(name)
@@ -124,19 +196,33 @@ def _trajectory(root: Path, row: dict[str, Any]) -> list[tuple[Any, ...]]:
             return None
         try:
             data = _read_json(root / occurrence["bundle"] / "candidate.json")["candidate"]
+            valid_ids = set(_symbols_by_id(candidate.reactant))
+            ids = tuple(data["atom_ids"])
+            if any(
+                isinstance(atom_id, bool)
+                or not isinstance(atom_id, Integral)
+                or int(atom_id) not in valid_ids
+                for atom_id in ids
+            ):
+                raise ValueError("candidate atom_ids must be valid integer atom IDs")
             return replace(
                 candidate,
-                atom_ids=tuple(data["atom_ids"]),
-                reactant_bonds=frozenset(map(tuple, data["reactant_bonds"])),
-                product_bonds=frozenset(map(tuple, data["product_bonds"])),
+                atom_ids=tuple(int(atom_id) for atom_id in ids),
+                reactant_bonds=_parse_bonds(data["reactant_bonds"], valid_ids),
+                product_bonds=_parse_bonds(data["product_bonds"], valid_ids),
             )
         except Exception:
             lost_bundles.add(occurrence["bundle"])
             return None
 
-    def result_file(path: Path) -> dict[str, Any] | None:
+    def result_file(
+        path: Path, *, require_bonds: bool = False, valid_ids: set[int] | None = None
+    ) -> dict[str, Any] | None:
         try:
-            result = _read_json(path)
+            result = _validate_result(_read_json(path), valid_ids=valid_ids)
+            if require_bonds and valid_ids is None:
+                _parse_bonds(result.get("reactant_bonds"))
+                _parse_bonds(result.get("product_bonds"))
             pathways[result["status"]] += 1
             return result
         except Exception:
@@ -162,19 +248,16 @@ def _trajectory(root: Path, row: dict[str, Any]) -> list[tuple[Any, ...]]:
             refined.append(as_refined(occurrence, candidate) if validated else None)
             if result.get("steps"):
                 event = bundle(occurrence)
+                event_ids = None if event is None else set(_symbols_by_id(event.reactant))
                 for step in result["steps"]:
                     step_path = path.parent / f"step-{step['step']}" / "result.json"
-                    step_result = result_file(step_path)
+                    step_result = result_file(step_path, require_bonds=True, valid_ids=event_ids)
                     if step_result is None:
                         continue
-                    try:
-                        bonds = {
-                            key: frozenset(map(tuple, step_result[key]))
-                            for key in ("reactant_bonds", "product_bonds")
-                        }
-                    except Exception:
-                        unreadable["result file"] += 1
-                        continue
+                    bonds = {
+                        key: _parse_bonds(step_result[key], event_ids)
+                        for key in ("reactant_bonds", "product_bonds")
+                    }
                     part = event and replace(event, **bonds)
                     steps.append((part, 1, [step_result], occurrence["occurrence_id"], [part]))
         classes.append((candidate, len(occurrences), results, example, refined))

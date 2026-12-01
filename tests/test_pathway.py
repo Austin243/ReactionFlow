@@ -1033,3 +1033,25 @@ def test_unused_intermediate_frame_and_lookback_fallback_cell() -> None:
     assert fallback2.frames == (2, 3)
     assert incompatible_stages == ["relax_reactant", "relax_product"]
     np.testing.assert_allclose(fallback2.images[0].cell.array, candidate.reactant.cell.array)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("relax_fmax", np.nan),
+        ("relax_fmax", np.inf),
+        ("relax_fmax", True),
+        ("neb_fmax", np.nan),
+        ("neb_fmax", np.inf),
+        ("neb_fmax", False),
+        ("max_volume_change_fraction", np.nan),
+        ("max_volume_change_fraction", np.inf),
+        ("max_volume_change_fraction", True),
+        ("max_cell_strain", np.nan),
+        ("max_cell_strain", np.inf),
+        ("max_cell_strain", False),
+    ],
+)
+def test_pathway_config_rejects_nonfinite_and_bool_float_controls(field, value) -> None:
+    with pytest.raises(ValueError):
+        PathwayConfig(**{field: value})

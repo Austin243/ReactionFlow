@@ -85,8 +85,11 @@ def run_frames(root: str | Path, *, timestep_fs: float | None = None) -> Iterato
     a segment that is missing, empty or cut is passed over, so that the later ones still count.
     """
 
+    segments_dir = Path(root) / "segments"
+    if not segments_dir.is_dir():
+        return
     segments = sorted(
-        (path for path in (Path(root) / "segments").iterdir() if path.name.isdigit()),
+        (path for path in segments_dir.iterdir() if path.is_dir() and path.name.isdigit()),
         key=lambda path: int(path.name),
     )
     last = -1
