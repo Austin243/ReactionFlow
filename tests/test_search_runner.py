@@ -214,3 +214,63 @@ def test_changed_settings_and_second_writers_are_refused(tmp_path):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(RuntimeError, match="another process"):
             run(tmp_path, TwoStates(), steps=1)
+
+
+@pytest.mark.parametrize("basins", ["none", "bonds"])
+def test_rate_underflow_stops_cleanly_and_stopped_runs_are_idempotent(tmp_path, basins):
+    # A 19.5 eV barrier at 300 K underflows exp(-barrier / kT) to 0 in float64.
+    backend = TwoStates(script={i: (0.5, 1, 19.5) for i in range(10)})
+    state = run(tmp_path / basins, backend, steps=1, basins=basins)
+    assert state["stop_reason"] == "rate_underflow"
+    assert state["steps"] == 0
+    calls = len(backend.calls)
+    before = records(tmp_path / basins)
+    assert run(tmp_path / basins, backend, steps=1, basins=basins) == state
+    assert len(backend.calls) == calls and records(tmp_path / basins) == before
+
+    # A run that stopped with no_push is also idempotent on resume.
+    no_push = TwoStates()
+    no_push.search = lambda atoms, *, seed: ProcessResult("no_push", "nothing selected")
+    stopped = run(tmp_path / f"nopush-{basins}", no_push, steps=1, basins=basins)
+    assert stopped["stop_reason"] == "no_push" and stopped["attempts"] == 1
+    assert run(tmp_path / f"nopush-{basins}", no_push, steps=1, basins=basins) == stopped
+
+
+def test_out_of_window_reverse_process_does_not_reset_product_confidence(tmp_path):
+    # State 0 has 0 -> 2 at 0.1 eV (window up to 0.62 eV) and 0 -> 1 at 0.5 eV (larger prefactor
+    # so step 0 moves to state 1). State 1's lowest exit is 1 -> 0 at 0.5 eV (window up to 1.02 eV),
+    # so a new 0.9 eV saddle 1 -> 0 enters state 1's table while lying outside state 0's window.
+    class AsymmetricWindows(TwoStates):
+        def relax(self, atoms):
+            return at(atoms, 0), 0.0
+
+        def search(self, atoms, *, seed):
+            x = round(atoms.positions[0, 0])
+            seen = sum(1 for origin, _ in self.calls if origin == x)
+            self.calls.append((x, seed))
+            if x == 0:
+                if seen == 0:
+                    saddle_x, product_x, saddle_energy, prefactor = 0.2, 2, 0.1, 1e8
+                else:
+                    saddle_x, product_x, saddle_energy, prefactor = 0.5, 1, 0.5, 1e20
+            elif seen == 0:
+                saddle_x, product_x, saddle_energy, prefactor = 0.8, 0, 0.9, 1e13
+            else:
+                saddle_x, product_x, saddle_energy, prefactor = 0.5, 0, 0.5, 1e20
+            return ProcessResult(
+                "good",
+                "",
+                saddle=at(atoms, saddle_x),
+                product=at(atoms, product_x),
+                reactant_energy=0.0,
+                saddle_energy=saddle_energy,
+                product_energy=0.0,
+                prefactor=prefactor,
+                reverse_prefactor=prefactor,
+                metadata={"seed": seed},
+            )
+
+    state = run(tmp_path, AsymmetricWindows(), steps=2)
+    assert state["current"] == "state-000000"
+    assert state["states"]["state-000000"]["repeats"] == 2
+    assert len(state["states"]["state-000000"]["processes"]) == 3

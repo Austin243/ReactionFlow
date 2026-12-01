@@ -334,3 +334,99 @@ def test_basins_setting_is_validated():
         AKMCConfig(basins="graph")
     assert AKMCConfig().basins == "none"
     assert math.isfinite(AKMCConfig(basins="bonds").kT)
+
+
+def test_joined_exit_in_known_basin_registers_on_start_side_without_double_counting(tmp_path):
+    # A and B share internal A <-> B (0.05 eV) and equal energy 0.0. Once B is in A's basin,
+    # NOT_CONNECTED searches from A over saddle S (B -> C, 0.6 eV) must register on B, skip
+    # prefactor recomputation on repeats, and keep the exact basin escape time 2 / k_BC.
+    kT = AKMCConfig(temperature_K=300.0).kT
+    chemical = rate(PREFACTOR, CHEMICAL, kT)
+
+    def shared_saddle(atoms: Atoms) -> Atoms:
+        saddle = place(atoms, "C")
+        midpoint = (place(atoms, "B").positions + place(atoms, "C").positions) / 2
+        saddle.positions = midpoint + np.array([0.0, 0.0, 0.3])
+        return saddle
+
+    class KnownBasinJoined(Conformers):
+        def __init__(self):
+            super().__init__()
+            self.prefactor_calls = 0
+
+        def search(self, atoms, *, seed):
+            origin = label(atoms)
+            count = sum(1 for name in self.calls if name == origin)
+            self.calls.append(origin)
+            if origin == "A":
+                # First search finds A -> B (so B enters A's basin). Next two return NOT_CONNECTED
+                # over B -> C; remaining searches repeat A -> B until A reaches confidence.
+                if count in (1, 2):
+                    return ProcessResult(
+                        "failed",
+                        "Saddle is not connected to initial state",
+                        saddle=shared_saddle(atoms),
+                        saddle_energy=CHEMICAL,
+                        metadata={"seed": seed, "termination_reason": 6},
+                        minima=((place(atoms, "B"), ENERGY["B"]), (place(atoms, "C"), ENERGY["C"])),
+                    )
+                product, saddle_energy = "B", INTERNAL
+            elif origin == "B":
+                # B finds direct B -> C over the EXACT same saddle S, plus B -> A.
+                product, saddle_energy = ("C", CHEMICAL) if count % 2 == 0 else ("A", INTERNAL)
+            else:
+                product, saddle_energy = "B", CHEMICAL
+            if {origin, product} == {"B", "C"}:
+                saddle = shared_saddle(atoms)
+            else:
+                saddle = place(atoms, product)
+                midpoint = (saddle.positions + place(atoms, origin).positions) / 2
+                saddle.positions = midpoint + np.array([0.0, 0.0, 0.3])
+            return ProcessResult(
+                "good",
+                "",
+                saddle=saddle,
+                product=place(atoms, product),
+                reactant_energy=ENERGY[origin],
+                saddle_energy=saddle_energy,
+                product_energy=ENERGY[product],
+                prefactor=PREFACTOR,
+                reverse_prefactor=PREFACTOR,
+                metadata={"seed": seed},
+            )
+
+        def prefactors(self, first, saddle, second):
+            self.prefactor_calls += 1
+            return PREFACTOR, PREFACTOR
+
+    backend = KnownBasinJoined()
+    state = run(tmp_path / "after", backend, basins="bonds")
+    assert backend.prefactor_calls == 1
+    taken = steps(tmp_path / "after")
+    assert taken[-1]["chemical"] is True
+    assert taken[-1]["mean_escape_time_s"] == pytest.approx(2 / chemical, rel=1e-12)
+    assert len(state["states"][state["current"]]["processes"]) == 1
+
+    # Even if A discovered the joined B -> C exit BEFORE A <-> B existed, once B joins the
+    # basin and finds direct B -> C over the same saddle S, _basin_exit deduplicates S.
+    class JoinedBeforeInternal(KnownBasinJoined):
+        def search(self, atoms, *, seed):
+            origin = label(atoms)
+            if origin == "A" and not self.calls:
+                self.calls.append("A")
+                return ProcessResult(
+                    "failed",
+                    "Saddle is not connected to initial state",
+                    saddle=shared_saddle(atoms),
+                    saddle_energy=CHEMICAL,
+                    metadata={"seed": seed, "termination_reason": 6},
+                    minima=((place(atoms, "B"), ENERGY["B"]), (place(atoms, "C"), ENERGY["C"])),
+                )
+            return Conformers.search(self, atoms, seed=seed)
+
+    before_backend = JoinedBeforeInternal()
+    run(tmp_path / "before", before_backend, basins="bonds")
+    taken_before = steps(tmp_path / "before")
+    assert taken_before[-1]["chemical"] is True
+    assert taken_before[-1]["processes_in_window"] == 1
+    assert taken_before[-1]["mean_escape_time_s"] == pytest.approx(2 / chemical, rel=1e-12)

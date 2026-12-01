@@ -7,7 +7,14 @@ import pytest
 from ase import Atoms
 
 from reactionflow.detection import BondDetectorConfig, assign_atom_ids
-from reactionflow.search.eon import EONSettings, guided_push
+from reactionflow.search.eon import (
+    EONBackend,
+    EONSettings,
+    ProcessResult,
+    _finite_result,
+    _linked_sets,
+    guided_push,
+)
 
 # C bonded to both H, and N alone: 3.0 Å from C, 1.9 Å from the first H, 4.1 Å from the second.
 ATOMS = assign_atom_ids(
@@ -152,3 +159,85 @@ def test_together_pushes_one_pair_per_entry_linked_through_shared_atoms():
     assert mode[1] @ (STEP.positions[4] - STEP.positions[1]) > 0
     distance = np.linalg.norm(positions[2] - positions[0])
     assert distance == pytest.approx(2.9 - EONSettings.displace_size_A, abs=0.1)
+
+
+def test_symmetric_together_push_is_finite_and_linked_sets_memoizes_rings():
+    # Collinear Pt(fixed)-C-Pt(fixed): breaking both C-Pt bonds cancels the raw push vector,
+    # so guided_push must fall back to a finite unit direction along free-atom jitter.
+    bridged = assign_atom_ids(
+        Atoms("PtCPt", positions=[[0, 0, 0], [1.9, 0, 0], [3.8, 0, 0]], cell=[12, 12, 12])
+    )
+    pushed = push({"break": ["C-Pt", "C-Pt"], "together": True}, fixed=[0, 2], atoms=bridged)
+    assert pushed is not None
+    positions, mode, _ = pushed
+    assert np.isfinite(positions).all()
+    assert np.isfinite(mode).all()
+    assert np.linalg.norm(mode) == pytest.approx(1.0)
+    assert not mode[[0, 2]].any()
+
+    # An 8-bond ring has 8! unmemoized orderings for one linked set; memoization solves it at once.
+    ring = [(i, (i + 1) % 8) for i in range(8)]
+    assert _linked_sets([ring] * 8) == [tuple(sorted(ring))]
+
+
+def test_finite_result_and_backend_interrupt_and_dead_model_propagation():
+    bad_atoms = Atoms("H2", positions=[[0, 0, 0], [np.nan, 0, 0]], cell=[6, 6, 6])
+    for broken in (
+        ProcessResult("good", "ok", saddle_energy=np.nan, prefactor=1e13, reverse_prefactor=1e13),
+        ProcessResult("good", "ok", saddle_energy=0.5, prefactor=0.0, reverse_prefactor=1e13),
+        ProcessResult("failed", "nc", saddle=bad_atoms, saddle_energy=0.5),
+    ):
+        checked = _finite_result(broken)
+        assert checked.status == "failed" and checked.saddle is None
+
+    # Stub an EONBackend without pyeonclient to verify relax() and prefactors() propagate Ctrl-C
+    # and dead-model RuntimeError rather than swallowing them.
+    class FakeMatter:
+        def __init__(self, failures, exc):
+            self._failures = failures
+            self._exc = exc
+
+        def relax(self):
+            self._failures.append(self._exc)
+            return self, False
+
+    class FakeParams:
+        prefactor_min_value = 1e8
+        prefactor_max_value = 1e18
+
+    class FakeEON:
+        def get_prefactors(self, params, *matters):
+            matters[0]._failures.append(matters[0]._exc)
+            raise RuntimeError("hessian failed")
+
+    class BrokenCalc:
+        def get_potential_energy(self, *_args, **_kwargs):
+            raise RuntimeError("gpu lost")
+
+    atoms = assign_atom_ids(Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=[8, 8, 8]))
+    backend = object.__new__(EONBackend)
+    backend.calculator = BrokenCalc()
+    backend.settings = EONSettings()
+    backend.temperature_K = 300.0
+    backend.detector = BondDetectorConfig()
+    backend._failures = []
+    backend._eon = FakeEON()
+    backend._parameters = lambda **_kwargs: FakeParams()
+
+    exc_box: list[BaseException] = [KeyboardInterrupt("ctrl-c")]
+    backend._matter = lambda *_args, **_kwargs: (FakeMatter(backend._failures, exc_box[0]), None)
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
+        backend.relax(atoms)
+
+    exc_box[0] = RuntimeError("gpu lost")
+    with pytest.raises(RuntimeError, match="gpu lost"):
+        backend.relax(atoms)
+
+    backend._failures.clear()
+    with pytest.raises(RuntimeError, match="starting structure"):
+        backend.prefactors(atoms, atoms, atoms)
+
+    backend._failures.clear()
+    exc_box[0] = KeyboardInterrupt("ctrl-c-pref")
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c-pref"):
+        backend.prefactors(atoms, atoms, atoms)

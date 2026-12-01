@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import fcntl
 import json
+import subprocess
+import sys
 from typing import ClassVar
 
 import numpy as np
@@ -261,3 +264,40 @@ def test_md_mode_is_optional_and_explicit_md_keeps_validation_output(tmp_path, c
     assert CampaignConfig.load(path) == legacy
     assert main(["validate", str(path)]) == 0
     assert json.loads(capsys.readouterr().out) == original
+
+
+def test_lock_contention_and_bad_rank_keep_last_error_and_eon_output_flushes(tmp_path):
+    path = campaign(tmp_path)
+    root = tmp_path / "runs"
+    root.mkdir()
+    last_error = root / "last-error.json"
+    saved = json.dumps({"error": "RuntimeError: previous run failed"}) + "\n"
+    last_error.write_text(saved)
+
+    with pytest.raises(IndexError):
+        main(["run", str(path), "--index", "1"])
+    assert last_error.read_text() == saved
+
+    with (root / ".search.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match="another process"):
+            main(["run", str(path), "--index", "0"])
+    assert last_error.read_text() == saved
+
+    log = tmp_path / "eon.log"
+    script = (
+        "from pathlib import Path; "
+        "from reactionflow.search.cli import _eon_output; "
+        f"log = Path({str(log)!r});\n"
+        "with _eon_output(log):\n"
+        "    print('buffered line', end='')\n"
+        "print('after')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.stdout == "after\n"
+    assert log.read_text() == "buffered line"

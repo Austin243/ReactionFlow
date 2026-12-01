@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -20,7 +21,7 @@ from ase.io.jsonio import encode
 
 from .._durable import ensure_directory, file_digest, publish, sync_directory
 from ..detection import BondDetectorConfig, canonical_copy
-from .akmc import AKMCConfig, basin_escape, confidence, in_window, kmc_step, rate
+from .akmc import AKMCConfig, basin_escape, confidence, in_window, kmc_step_from_weights, rate
 from .eon import NOT_CONNECTED, ProcessResult, _detector_contract, validate_start
 from .labels import bond_changes, reversed_changes
 from .records import SearchStore
@@ -64,15 +65,23 @@ def _bind_contract(root: Path, expected: dict[str, Any]) -> None:
     publish(temporary, path)
 
 
-def _state_id(store: SearchStore, backend: Any, atoms: Atoms, energy: float) -> str:
-    """Return the known state these atoms are in, or record a new one."""
+def _find_state_id(store: SearchStore, backend: Any, atoms: Atoms, energy: float) -> str | None:
+    """Return the known state ID these atoms match, or None."""
 
-    states = store.ids("states")
-    for identifier in states:
+    for identifier in store.ids("states"):
         known = store.read("states", identifier)
         if backend.same(known.structures["atoms"], known.data["energy_eV"], atoms, energy):
             return identifier
-    identifier = f"state-{len(states):06d}"
+    return None
+
+
+def _state_id(store: SearchStore, backend: Any, atoms: Atoms, energy: float) -> str:
+    """Return the known state these atoms are in, or record a new one."""
+
+    existing = _find_state_id(store, backend, atoms, energy)
+    if existing is not None:
+        return existing
+    identifier = f"state-{len(store.ids('states')):06d}"
     store.write("states", identifier, {"energy_eV": energy}, structures={"atoms": atoms})
     return identifier
 
@@ -109,19 +118,47 @@ def _repeat(store: SearchStore, backend: Any, known: list[dict], saddle: Atoms, 
     return None
 
 
+def _basin_component(store: SearchStore, state: dict[str, Any], start_id: str) -> set[str]:
+    """Every known state reachable from `start_id` through bond-preserving processes."""
+
+    seen, queue = {start_id}, [start_id]
+    while queue:
+        name = queue.pop()
+        counters = state["states"].get(name)
+        if counters is None:
+            continue
+        for process in _processes(store, counters["processes"]):
+            product = process["product"]
+            if is_internal(process) and product in state["states"] and product not in seen:
+                seen.add(product)
+                queue.append(product)
+    return seen
+
+
 def _reverse(
-    store: SearchStore, backend: Any, state: dict[str, Any], forward_id: str, forward
-) -> str | None:
-    """Give the product state the same saddle in reverse, unless it already knows it."""
+    store: SearchStore,
+    backend: Any,
+    state: dict[str, Any],
+    forward_id: str,
+    forward,
+    config: AKMCConfig,
+) -> tuple[str | None, bool]:
+    """Give the product state the same saddle in reverse, unless it already knows it.
+
+    Returns ``(reverse_id, in_window)``, where ``in_window`` says whether the reverse exit enters
+    the product state's kept rate table and should therefore reset its confidence.
+    """
 
     reverse_id = f"{forward_id}r"
-    if reverse_id in store.ids("processes"):
-        return reverse_id
     data, structures = forward.data, forward.structures
     product = state["states"].get(data["product"], {"processes": []})
     known = _processes(store, product["processes"])
+    if reverse_id in store.ids("processes"):
+        existing = {**store.read("processes", reverse_id).data, "id": reverse_id}
+        kept = kept_processes([*known, existing], config)
+        return reverse_id, any(process["id"] == reverse_id for process in kept)
     if _repeat(store, backend, known, structures["saddle"], data["saddle_energy_eV"]):
-        return None
+        return None, False
     reactant = store.read("states", data["state"])
     process = {
         "state": data["product"],
@@ -136,16 +173,17 @@ def _reverse(
     }
     keep = {"saddle": structures["saddle"], "product": reactant.structures["atoms"]}
     store.write("processes", reverse_id, process, structures=keep)
-    return reverse_id
+    kept = kept_processes([*known, {**process, "id": reverse_id}], config)
+    return reverse_id, any(item["id"] == reverse_id for item in kept)
 
 
-def _joined_by_bonds(
-    backend: Any, result: ProcessResult, start: Atoms, detector: BondDetectorConfig
-) -> tuple[ProcessResult, Atoms, float] | None:
+def _not_connected_sides(
+    result: ProcessResult, start: Atoms, detector: BondDetectorConfig
+) -> tuple[Atoms, float, Atoms, float] | None:
     """A search EON rejects because neither minimum matches the start still leaves the start's
     chemical basin when one minimum keeps the start's bonds and the other changes them: on its way
-    to the saddle the start settled into another conformer. Return the search as a process to the
-    changed minimum, with the kept minimum and its energy."""
+    to the saddle the start settled into another conformer. Return the kept minimum and its energy
+    alongside the changed minimum and its energy."""
 
     if result.metadata.get("termination_reason") != NOT_CONNECTED:
         return None
@@ -156,18 +194,16 @@ def _joined_by_bonds(
     if len(kept) != 1 or len(changed) != 1:
         return None
     (side, side_energy), (product, product_energy) = kept[0], changed[0]
-    prefactors = backend.prefactors(side, result.saddle, product)
-    if prefactors is None:
-        return None
-    joined = replace(
-        result,
-        status="good",
-        product=product,
-        product_energy=product_energy,
-        prefactor=prefactors[0],
-        reverse_prefactor=prefactors[1],
-    )
-    return joined, side, side_energy
+    return side, side_energy, product, product_energy
+
+
+def _in_search_window(
+    barrier: float, bonds: dict[str, Any], known: list[dict[str, Any]], config: AKMCConfig
+) -> bool:
+    if config.basins == "none":
+        return in_window(barrier, min([barrier, *(p["barrier_eV"] for p in known)]), config)
+    lowest = min([barrier, *(p["barrier_eV"] for p in known if not is_internal(p))])
+    return is_internal({"bonds": bonds}) or in_window(barrier, lowest, config)
 
 
 def _attempt(
@@ -185,23 +221,73 @@ def _attempt(
     if forward_id in store.ids("processes"):
         # The search finished and its process was published before an interruption.
         forward = store.read("processes", forward_id)
-        reverse = _reverse(store, backend, state, forward_id, forward)
+        reverse, reverse_in_window = _reverse(store, backend, state, forward_id, forward, config)
         search = forward.data["search"]
-        return {**search, "status": "new", "process": forward_id, "reverse": reverse}, {}
+        return (
+            {
+                **search,
+                "status": "new",
+                "process": forward_id,
+                "reverse": reverse,
+                "reverse_in_window": reverse_in_window,
+            },
+            {},
+        )
     origin = store.read("states", origin_id)
     energy = origin.data["energy_eV"]
     result = backend.search(origin.structures["atoms"].copy(), seed=active["seed"])
     data = {**active, "backend": result.metadata, "message": result.message}
     if result.status == "no_push":
         return {**data, "status": "no_push"}, {}
-    reference, extra = energy, {}
+    owner_id, reference, extra = origin_id, energy, {}
+    known = _processes(store, state["states"][origin_id]["processes"])
     if config.basins == "bonds" and result.status != "good" and result.minima:
-        joined = _joined_by_bonds(backend, result, origin.structures["atoms"], detector)
-        if joined is not None:
-            result, start_side, data["start_side_energy_eV"] = joined
-            # A better conformer must not make the barrier look lower than it is.
-            reference = min(energy, data["start_side_energy_eV"])
-            extra = {"start_side": start_side}
+        sides = _not_connected_sides(result, origin.structures["atoms"], detector)
+        if sides is not None:
+            start_side, side_energy, product, product_energy = sides
+            matched_side = _find_state_id(store, backend, start_side, side_energy)
+            in_basin = matched_side is not None and matched_side in _basin_component(
+                store, state, origin_id
+            )
+            if in_basin:
+                assert matched_side is not None
+                owner_id = matched_side
+                reference = side_energy
+                known = _processes(store, state["states"][owner_id]["processes"])
+            else:
+                # A better conformer must not make the barrier look lower than it is.
+                reference = min(energy, side_energy)
+                extra = {"start_side": start_side}
+            barrier = result.saddle_energy - reference
+            bonds = bond_changes(origin.structures["atoms"], product, detector)
+            if not _in_search_window(barrier, bonds, known, config):
+                return {**data, "barrier_eV": barrier, "status": "outside_window"}, {}
+            repeated = _repeat(store, backend, known, result.saddle, result.saddle_energy)
+            if repeated is not None:
+                relevant = repeated in kept_processes(known, config)
+                return (
+                    {
+                        **data,
+                        "barrier_eV": barrier,
+                        "status": "repeat",
+                        "process": repeated["id"],
+                        "relevant": relevant,
+                    },
+                    {},
+                )
+            prefactors = backend.prefactors(start_side, result.saddle, product)
+            if prefactors is not None:
+                result = replace(
+                    result,
+                    status="good",
+                    product=product,
+                    product_energy=product_energy,
+                    prefactor=prefactors[0],
+                    reverse_prefactor=prefactors[1],
+                )
+                data["start_side_energy_eV"] = side_energy
+                if owner_id != origin_id:
+                    data["process_state"] = owner_id
     if result.status != "good":
         if not result.minima:
             return {**data, "status": "failed"}, {}
@@ -221,26 +307,20 @@ def _attempt(
         return {**data, "status": "failed"}, structures
     barrier = result.saddle_energy - reference
     data["barrier_eV"] = barrier
-    known = _processes(store, state["states"][origin_id]["processes"])
     bonds = bond_changes(origin.structures["atoms"], result.product, detector)
-    if config.basins == "none":
-        inside = in_window(barrier, min([barrier, *(p["barrier_eV"] for p in known)]), config)
-    else:
-        lowest = min([barrier, *(p["barrier_eV"] for p in known if not is_internal(p))])
-        inside = is_internal({"bonds": bonds}) or in_window(barrier, lowest, config)
-    if not inside:
+    if not _in_search_window(barrier, bonds, known, config):
         return {**data, "status": "outside_window"}, {}
     repeated = _repeat(store, backend, known, result.saddle, result.saddle_energy)
     if repeated is not None:
         relevant = repeated in kept_processes(known, config)
         return {**data, "status": "repeat", "process": repeated["id"], "relevant": relevant}, {}
     data["product"] = _state_id(store, backend, result.product, result.product_energy)
-    if data["product"] == origin_id:
+    if data["product"] == owner_id:
         # Equivalent atoms exchanged places: no state change, so no part of the kinetics.
         return {**data, "status": "same_state"}, {}
     data["status"] = "new"
     process = {
-        "state": origin_id,
+        "state": owner_id,
         "product": data["product"],
         "barrier_eV": barrier,
         "saddle_energy_eV": result.saddle_energy,
@@ -253,8 +333,18 @@ def _attempt(
     }
     keep = {"saddle": result.saddle, "product": result.product, **extra}
     store.write("processes", forward_id, process, structures=keep)
-    reverse = _reverse(store, backend, state, forward_id, store.read("processes", forward_id))
-    return {**data, "process": forward_id, "reverse": reverse}, {}
+    reverse, reverse_in_window = _reverse(
+        store, backend, state, forward_id, store.read("processes", forward_id), config
+    )
+    return (
+        {
+            **data,
+            "process": forward_id,
+            "reverse": reverse,
+            "reverse_in_window": reverse_in_window,
+        },
+        {},
+    )
 
 
 def _new_counters() -> dict[str, Any]:
@@ -265,24 +355,60 @@ def _commit_attempt(state: dict[str, Any], result: dict[str, Any]) -> None:
     counters = state["states"][result["state"]]
     counters["searches"] += 1
     if result["status"] == "new":
-        counters["processes"].append(result["process"])
+        owner = state["states"].setdefault(
+            result.get("process_state", result["state"]), _new_counters()
+        )
+        owner["processes"].append(result["process"])
+        owner["repeats"] = 0
         counters["repeats"] = 0
         product = state["states"].setdefault(result["product"], _new_counters())
         if result["reverse"]:
-            # A new exit from the product counts against its confidence as a found one would.
+            # A new exit from the product counts against its confidence only when inside its window.
             product["processes"].append(result["reverse"])
-            product["repeats"] = 0
+            if result.get("reverse_in_window", True):
+                product["repeats"] = 0
     elif result["status"] == "repeat" and result["relevant"]:
         counters["repeats"] += 1
     state["attempts"] += 1
     state["active"] = None
 
 
+def _redundant_joined_exits(
+    store: SearchStore, backend: Any, kept: dict[str, list[dict[str, Any]]], basin: set[str]
+) -> set[str]:
+    """Process IDs of joined exits whose saddle is already represented in the basin."""
+
+    direct: list[tuple[Atoms, float]] = []
+    joined: list[tuple[str, Atoms, float]] = []
+    for name in sorted(basin):
+        for process in kept[name]:
+            if is_internal(process) and process["product"] in basin:
+                continue
+            stored = store.read("processes", process["id"])
+            saddle = stored.structures["saddle"]
+            energy = process["saddle_energy_eV"]
+            if "start_side" in stored.structures:
+                joined.append((process["id"], saddle, energy))
+            else:
+                direct.append((saddle, energy))
+    if not joined:
+        return set()
+    drop: set[str] = set()
+    seen = list(direct)
+    for pid, saddle, energy in joined:
+        if any(backend.same(other, other_energy, saddle, energy) for other, other_energy in seen):
+            drop.add(pid)
+        else:
+            seen.append((saddle, energy))
+    return drop
+
+
 def _basin_exit(
-    store: SearchStore, state: dict[str, Any], config: AKMCConfig
-) -> tuple[dict[str, Any], float, dict[str, Any]] | None:
+    store: SearchStore, state: dict[str, Any], backend: Any, config: AKMCConfig
+) -> tuple[dict[str, Any], float, dict[str, Any]] | str:
     """Pick the exit from the explored part of the current chemical basin, its time, and what the
-    step records about the basin, or return None if the basin is closed.
+    step records about the basin, or return a stop reason when the basin is closed or its escape
+    rate underflows float64.
 
     The basin holds every state reached from the current one through processes that form and
     break no bond and that has been searched to the confidence target. Its exits are chemical
@@ -304,10 +430,13 @@ def _basin_exit(
             if is_internal(process) and product in explored and product not in basin:
                 basin.add(product)
                 queue.append(product)
+    redundant = _redundant_joined_exits(store, backend, kept, basin)
     rates, exits = {}, {}
     for name in sorted(basin):
         rates[name] = []
         for process in kept[name]:
+            if process["id"] in redundant:
+                continue
             value = rate(process["prefactor_s"], process["barrier_eV"], config.kT)
             if is_internal(process) and process["product"] in basin:
                 rates[name].append((process["product"], value))
@@ -315,15 +444,27 @@ def _basin_exit(
                 rates[name].append((process["id"], value))
                 exits[process["id"]] = process
     if not exits:
-        return None
-    probabilities, mean = basin_escape(rates, current)
-    order = sorted(probabilities)
-    pick, dt = kmc_step([probabilities[e] / mean for e in order], [config.seed, 1, state["steps"]])
+        return "no_chemical_exit"
+    try:
+        probabilities, mean = basin_escape(rates, current)
+        order = sorted(probabilities)
+        weights = [probabilities[e] for e in order]
+        pick, dt = kmc_step_from_weights(weights, mean, [config.seed, 1, state["steps"]])
+    except (ValueError, OverflowError):
+        return "rate_underflow"
+    total_rate = 1.0 / mean
+    if not (
+        total_rate > 0
+        and math.isfinite(total_rate)
+        and math.isfinite(dt)
+        and math.isfinite(state["time_s"] + dt)
+    ):
+        return "rate_underflow"
     chosen = exits[order[pick]]
     details = {
         "exit_state": chosen["state"],
         "chemical": not is_internal(chosen),
-        "total_rate_s": 1.0 / mean,
+        "total_rate_s": total_rate,
         "mean_escape_time_s": mean,
         "escape_probability": probabilities[chosen["id"]],
         "basin_states": len(basin),
@@ -332,23 +473,47 @@ def _basin_exit(
     return chosen, dt, details
 
 
-def _step(store: SearchStore, state: dict[str, Any], config: AKMCConfig) -> dict[str, Any] | None:
+def _step(
+    store: SearchStore, state: dict[str, Any], backend: Any, config: AKMCConfig
+) -> dict[str, Any] | str:
     identifier = f"step-{state['steps']:06d}"
     if identifier in store.ids("steps"):
         return store.read("steps", identifier).data
     current = state["current"]
     counters = state["states"][current]
     if config.basins == "bonds":
-        found = _basin_exit(store, state, config)
-        if found is None:
-            return None
+        found = _basin_exit(store, state, backend, config)
+        if isinstance(found, str):
+            return found
         chosen, dt, details = found
     else:
         window = kept_processes(_processes(store, counters["processes"]), config)
-        rates = [rate(p["prefactor_s"], p["barrier_eV"], config.kT) for p in window]
-        pick, dt = kmc_step(rates, [config.seed, 1, state["steps"]])
+        if not window:
+            return "no_chemical_exit"
+        lowest = min(process["barrier_eV"] for process in window)
+        weights = [
+            process["prefactor_s"] * math.exp(-(process["barrier_eV"] - lowest) / config.kT)
+            for process in window
+        ]
+        shifted_total = math.fsum(weights)
+        if not math.isfinite(shifted_total) or not shifted_total > 0:
+            return "rate_underflow"
+        log_total = math.log(shifted_total) - lowest / config.kT
+        try:
+            total_rate = math.exp(log_total)
+            mean = math.exp(-log_total)
+            pick, dt = kmc_step_from_weights(weights, mean, [config.seed, 1, state["steps"]])
+        except (ValueError, OverflowError):
+            return "rate_underflow"
+        if not (
+            total_rate > 0
+            and math.isfinite(total_rate)
+            and math.isfinite(dt)
+            and math.isfinite(state["time_s"] + dt)
+        ):
+            return "rate_underflow"
         chosen = window[pick]
-        details = {"total_rate_s": float(sum(rates)), "processes_in_window": len(window)}
+        details = {"total_rate_s": total_rate, "processes_in_window": len(window)}
     data = {
         "from": current,
         "to": chosen["product"],
@@ -418,6 +583,8 @@ def run_exploration(
         store = SearchStore(root)
         if (root / "search-state.json").exists():
             state = read_search_state(root)
+            if state.get("stop_reason") is not None:
+                return state
         else:
             relaxed, energy = backend.relax(atoms)
             initial = _state_id(store, backend, relaxed, energy)
@@ -442,9 +609,9 @@ def run_exploration(
             if state["active"] is None:
                 counters = state["states"][state["current"]]
                 if confidence(counters["repeats"]) >= config.confidence:
-                    step = _step(store, state, config)
-                    if step is None:
-                        stop_reason = "no_chemical_exit"
+                    step = _step(store, state, backend, config)
+                    if isinstance(step, str):
+                        stop_reason = step
                         break
                     state.update(current=step["to"], time_s=step["time_s"])
                     state["steps"] += 1
