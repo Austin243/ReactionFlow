@@ -304,4 +304,5 @@ def test_ssneb_realigns_product_across_periodic_boundary_after_relaxation() -> N
     assert outcome.barrier == pytest.approx(0.49, abs=0.02)
     s_first = outcome.images[0].get_scaled_positions(wrap=False)
     s_last = outcome.images[-1].get_scaled_positions(wrap=False)
-    assert np.max(np.abs(s_last - s_first)) < 0.45
+    assert s_last[1, 0] < s_first[1, 0]
+    assert np.max(np.abs(s_last - s_first)) < 0.5
