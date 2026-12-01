@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Any, Literal
 
 import numpy as np
@@ -100,11 +101,21 @@ def transport_copy(atoms: Atoms) -> Atoms:
     return copy
 
 
+def _positive_finite(value: object, message: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise TypeError(message)
+    result = float(value)
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError(message)
+    return result
+
+
 def _threshold(value: object) -> tuple[float, float]:
-    if not isinstance(value, Sequence) or isinstance(value, str) or len(value) != 2:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 2:
         raise TypeError("a pair threshold must be (form_distance, break_distance)")
-    form, breaking = map(float, value)
-    if not 0 < form < breaking:
+    form = _positive_finite(value[0], "bond thresholds must be finite positive numbers")
+    breaking = _positive_finite(value[1], "bond thresholds must be finite positive numbers")
+    if form >= breaking:
         raise ValueError("bond thresholds must satisfy 0 < form < break")
     return form, breaking
 
@@ -119,16 +130,20 @@ class BondDetectorConfig:
     pair_thresholds: Mapping[object, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        form = float(self.form_scale)
-        breaking = float(self.break_scale)
-        if not 0 < form < breaking:
+        form = _positive_finite(self.form_scale, "scales must be finite positive numbers")
+        breaking = _positive_finite(self.break_scale, "scales must be finite positive numbers")
+        if form >= breaking:
             raise ValueError("scales must satisfy 0 < form_scale < break_scale")
         if not _is_count(self.persistence_frames, 1):
             raise ValueError("persistence_frames must be positive")
-        thresholds = {
-            _element_pair(pair): _threshold(threshold)
-            for pair, threshold in self.pair_thresholds.items()
-        }
+        if not isinstance(self.pair_thresholds, Mapping):
+            raise TypeError("pair_thresholds must be a mapping")
+        thresholds: dict[ElementPair, tuple[float, float]] = {}
+        for pair, threshold in self.pair_thresholds.items():
+            key = _element_pair(pair)
+            if key in thresholds:
+                raise ValueError(f"duplicate pair threshold for {'-'.join(key)!r}")
+            thresholds[key] = _threshold(threshold)
         object.__setattr__(self, "form_scale", form)
         object.__setattr__(self, "break_scale", breaking)
         object.__setattr__(self, "pair_thresholds", thresholds)

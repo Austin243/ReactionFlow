@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import numpy as np
+import pytest
 from ase import Atoms
 
 from reactionflow import BondChangeDetector, BondDetectorConfig, assign_atom_ids
@@ -106,3 +107,20 @@ def test_equal_thresholds_are_element_neutral() -> None:
         outcomes.append((event.event_type, event.atom_ids, event.confirmed_frame))
 
     assert outcomes == [("formed", (10, 20), 1)] * 3
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"break_scale": float("inf")},
+        {"form_scale": float("nan")},
+        {"form_scale": True},
+        {"pair_thresholds": None},
+        {"pair_thresholds": {"C-O": (0.8, float("inf"))}},
+        {"pair_thresholds": {"C-O": (0.8, True)}},
+        {"pair_thresholds": {"C-O": (0.8, 1.2), "O-C": (1.0, 1.5)}},
+    ],
+)
+def test_detector_config_rejects_invalid_values(kwargs: dict[str, object]) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        BondDetectorConfig(**kwargs)

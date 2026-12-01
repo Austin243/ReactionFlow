@@ -95,6 +95,11 @@ def test_scan_region_radius_decides_whether_distant_flicker_holds_back_a_break(
 def test_scan_rejects_options_that_do_not_fit_its_source(tmp_path) -> None:
     path = tmp_path / "md.extxyz"
     write(path, hydrogen(0, 0.7))
-    for options in (["--index", "0"], ["--radius", "-1"], ["--pair", "H-H", "1.2", "0.8"]):
+    for options in (
+        ["--index", "0"],
+        ["--radius", "-1"],
+        ["--pair", "H-H", "1.2", "0.8"],
+        ["--pair", "H-H", "0.8", "inf"],
+    ):
         with pytest.raises(SystemExit):
             main(["scan", str(path), *options])
