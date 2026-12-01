@@ -111,7 +111,10 @@ def cached_download(
         with publishing(temporary, final):
             path = temporary / "model"
             with urlopen(url, timeout=60) as response, path.open("wb") as handle:
-                final_url = response.geturl() if hasattr(response, "geturl") else url
+                try:
+                    final_url = response.geturl()
+                except AttributeError:
+                    final_url = getattr(response, "url", url)
                 if isinstance(final_url, str) and not final_url.lower().startswith("https://"):
                     raise ValueError(
                         "pretrained model downloads cannot redirect to a non-HTTPS URL"
