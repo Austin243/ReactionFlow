@@ -70,8 +70,19 @@ def _trajectory_contract(campaign: CampaignConfig, index: int) -> dict[str, obje
     }
 
 
+def _json_safe(value: object) -> object:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def _publish_json(value: dict[str, object], temporary: Path, path: Path) -> None:
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    text = json.dumps(_json_safe(value), indent=2, sort_keys=True, allow_nan=False) + "\n"
+    temporary.write_text(text, encoding="utf-8")
     publish(temporary, path)
 
 
@@ -261,11 +272,14 @@ def check_band(
     *,
     index: int,
     pressure_GPa: float | None,
+    environment: Mapping[str, str] | None = None,
 ) -> tuple[Path, dict[str, object]]:
     """Test a band's saddle with one trajectory's model and write the verdict beside the band."""
 
     images = read(band, ":")
-    trajectory = campaign.trajectory(index)
+    if campaign.require_gpu:
+        visible_gpu(environment)
+    trajectory = replace(campaign.trajectory(index), pressure_GPa=pressure_GPa)
     adapter = load_mlip_adapter(campaign.adapter_for(index), trajectory)
     with adapter.calculator("check") as calculator:
         outcome = check_saddle(
@@ -276,30 +290,56 @@ def check_band(
             pressure_GPa=pressure_GPa,
         )
         forces = largest_forces(outcome, calculator)
-    result: dict[str, object] = {
+    safe_forces = {
+        key: (
+            value
+            if not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value)
+            else None
+        )
+        for key, value in forces.items()
+    }
+    raw_result: dict[str, object] = {
         "band": str(band.resolve()),
         "trajectory_id": trajectory.id,
         "reactionflow_version": __version__,
         **outcome.to_dict(),
-        "largest_force_eV_A": forces,
+        "largest_force_eV_A": safe_forces,
     }
-    del result["method"]  # how the band was made is not known here
+    del raw_result["method"]  # how the band was made is not known here
     # This reports and does not decide: the verdict rests on curvature and connectivity alone.
-    if outcome.barrier is not None and None not in forces.values():
+    if outcome.barrier is not None:
         options = campaign.reaction_run.pathway
         concerns = []
-        if forces["highest"] > options.neb_fmax:
+        highest = safe_forces["highest"]
+        first = safe_forces["first"]
+        last = safe_forces["last"]
+        if highest is not None and highest > options.neb_fmax:
             concerns.append(
-                f"the highest image carries a force of {forces['highest']:.3g} eV/Å, where a "
+                f"the highest image carries a force of {highest:.3g} eV/Å, where a "
                 f"stationary point would carry about neb_fmax, {options.neb_fmax:g}"
             )
-        if max(forces["first"], forces["last"]) > options.relax_fmax:
+        if first is not None and last is not None and max(first, last) > options.relax_fmax:
             concerns.append(
-                f"the ends carry forces of {forces['first']:.3g} and {forces['last']:.3g} eV/Å, "
+                f"the ends carry forces of {first:.3g} and {last:.3g} eV/Å, "
                 f"where relaxed ends would carry about relax_fmax, {options.relax_fmax:g}, and "
                 "the barrier is measured from the first image as given"
             )
-        result["message"] = "; ".join(concerns)
+        elif first is not None and last is None and first > options.relax_fmax:
+            concerns.append(
+                f"the first image carries a force of {first:.3g} eV/Å, where a relaxed end "
+                f"would carry about relax_fmax, {options.relax_fmax:g}, and the barrier is "
+                "measured from the first image as given"
+            )
+        elif last is not None and first is None and last > options.relax_fmax:
+            concerns.append(
+                f"the last image carries a force of {last:.3g} eV/Å, where a relaxed end "
+                f"would carry about relax_fmax, {options.relax_fmax:g}"
+            )
+        if concerns:
+            raw_result["message"] = "; ".join(concerns)
+    result = {key: _json_safe(item) for key, item in raw_result.items()}
     path = band.with_name(f"{band.stem}.check.json")
     temporary = path.with_name(f".{path.name}-{uuid4().hex}.tmp")
     try:
@@ -693,6 +733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif arguments.command == "scan":
         if arguments.frame_ps is not None:
             parser.error("--frame-ps is for a trajectory file; a run records its own times")
+        _scan_settings(parser, arguments, campaign.reaction_run)
         count = len(campaign.trajectories)
         indices = range(count) if arguments.index is None else (arguments.index,)
         for index in indices:
@@ -769,7 +810,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             keys = ("status", "barrier_eV", "barrier_quantity", "pressure_GPa", "message")
         summary = {key: result[key] for key in keys}
-        print(json.dumps({arguments.command: str(path), **summary}, sort_keys=True))
+        print(
+            json.dumps({arguments.command: str(path), **summary}, sort_keys=True, allow_nan=False)
+        )
     else:
         _run_and_record(campaign, arguments)
     return 0

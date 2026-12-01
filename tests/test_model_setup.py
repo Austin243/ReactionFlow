@@ -243,7 +243,14 @@ def test_install_rejects_mace_and_uma_before_pip(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("index", "installed", "pinned"),
-    [(2, "mace-torch", "0.3.16"), (2, "torchani", "2.8.4"), (0, "fairchem-core", "2.23.0")],
+    [
+        (2, "mace-torch", "0.3.16"),
+        (2, "mace-torch", "0.3.14"),
+        (2, "torchani", "2.8.4"),
+        (2, "torchani", "2.9.0"),
+        (0, "fairchem-core", "2.23.0"),
+        (0, "fairchem-core", "2.24.0"),
+    ],
 )
 def test_install_preserves_existing_incompatible_backend(
     tmp_path, monkeypatch, index, installed, pinned

@@ -15,6 +15,10 @@ from .pathway import _RETIRED_KEYS
 from .run import DEFAULT_MAX_HOURS_PER_BARRIER, ReactionRunConfig
 
 
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"campaign JSON cannot contain non-finite constant {token!r}")
+
+
 def _mapping(value: object, name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
         raise TypeError(f"{name} must be an object with string keys")
@@ -150,8 +154,10 @@ class CampaignConfig:
     @classmethod
     def load(cls, path: str | Path) -> CampaignConfig:
         source = Path(path).resolve()
-        value = _mapping(json.loads(source.read_text(encoding="utf-8")), "campaign")
-        if value.get("schema_version") != 2:
+        raw = json.loads(source.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+        value = _mapping(raw, "campaign")
+        schema = value.get("schema_version")
+        if type(schema) is not int or schema != 2:
             raise ValueError("unsupported campaign schema; use schema_version 2")
         if value.get("mode", "md") != "md":
             raise ValueError("MD campaign requires mode 'md'")

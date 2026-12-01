@@ -76,11 +76,13 @@ class PathwayConfig:
     split_steps: bool = True
 
     def __post_init__(self) -> None:
-        if (
-            self.relax_fmax <= 0
-            or self.neb_fmax <= 0
-            or not np.isfinite(self.frequency_delta)
-            or self.frequency_delta <= 0
+        positive_floats = (self.relax_fmax, self.neb_fmax, self.frequency_delta)
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, Real)
+            or not np.isfinite(value)
+            or value <= 0
+            for value in positive_floats
         ):
             raise ValueError("force tolerances and frequency delta must be positive")
         counts = (self.relax_steps, self.images, self.neb_steps, self.ci_neb_steps)
@@ -88,11 +90,17 @@ class PathwayConfig:
             raise ValueError("step counts and images must be whole numbers")
         if self.relax_steps < 1 or self.images < 3 or self.neb_steps < 1 or self.ci_neb_steps < 1:
             raise ValueError("step counts must be positive and NEB needs at least three images")
-        if (
-            self.max_volume_change_fraction < 0
-            or self.max_cell_strain < 0
-            or not np.isfinite(self.curvature_cutoff_eV_A2)
-            or self.curvature_cutoff_eV_A2 < 0
+        non_negative_floats = (
+            self.max_volume_change_fraction,
+            self.max_cell_strain,
+            self.curvature_cutoff_eV_A2,
+        )
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, Real)
+            or not np.isfinite(value)
+            or value < 0
+            for value in non_negative_floats
         ):
             raise ValueError("cell-change limits and the curvature cutoff must be non-negative")
         if not _is_count(self.reactant_lookback, 0):

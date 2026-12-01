@@ -103,3 +103,39 @@ def test_scan_rejects_options_that_do_not_fit_its_source(tmp_path) -> None:
     ):
         with pytest.raises(SystemExit):
             main(["scan", str(path), *options])
+
+
+def test_run_frames_missing_segments_is_empty_and_campaign_scan_validates_upfront(tmp_path) -> None:
+    from reactionflow.scan import run_frames
+
+    assert list(run_frames(tmp_path / "unstarted")) == []
+
+    write(tmp_path / "start.extxyz", hydrogen(0, 0.7))
+    campaign = {
+        "schema_version": 2,
+        "structure": "start.extxyz",
+        "output_root": "runs",
+        "require_gpu": False,
+        "adapter_profiles": {
+            "emt": {
+                "factory": "reactionflow.adapters.ase:create_adapter",
+                "options": {"calculator_factory": "ase.calculators.emt:EMT"},
+            }
+        },
+        "trajectories": [
+            {
+                "id": "waiting",
+                "adapter_profile": "emt",
+                "total_steps": 1,
+                "timestep_fs": 0.5,
+                "temperature_K": 300.0,
+                "pressure_GPa": None,
+                "seed": 1,
+            }
+        ],
+    }
+    source = tmp_path / "campaign.json"
+    source.write_text(json.dumps(campaign), encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        main(["scan", str(source), "--radius", "-1"])

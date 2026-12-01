@@ -361,3 +361,92 @@ def test_barrier_time_limit_defaults_to_four_hours_and_null_turns_it_off(tmp_pat
     path.write_text(json.dumps({**value, "max_hours_per_barrier": 0}))
     with pytest.raises(ValueError, match="max_hours_per_barrier"):
         CampaignConfig.load(path)
+
+
+def test_campaign_load_rejects_nonfinite_json_and_float_schema_version(tmp_path) -> None:
+    path = _campaign(tmp_path)
+    text = path.read_text(encoding="utf-8")
+
+    for bad in ("NaN", "Infinity", "-Infinity"):
+        path.write_text(text.replace("20.0", bad), encoding="utf-8")
+        with pytest.raises(ValueError, match="non-finite"):
+            CampaignConfig.load(path)
+
+    value = json.loads(text)
+    value["schema_version"] = 2.0
+    path.write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema_version 2"):
+        CampaignConfig.load(path)
+
+
+def test_check_band_forwards_pressure_enforces_gpu_and_emits_valid_json(
+    tmp_path, monkeypatch
+) -> None:
+    from reactionflow import cli
+    from reactionflow.pathway import PathwayOutcome
+
+    seen_pressures: list[float | None] = []
+
+    class _CheckAdapter:
+        def __init__(self, trajectory, _options) -> None:
+            seen_pressures.append(trajectory.pressure_GPa)
+
+        @contextmanager
+        def calculator(self, _stage: str):
+            yield object()
+
+    path = _campaign(tmp_path, require_gpu=True)
+    loaded = CampaignConfig.load(path)
+    band_path = tmp_path / "band.extxyz"
+    write(band_path, [Atoms("H2", positions=[[0, 0, 0], [0.7, 0, 0]])] * 3)
+
+    with pytest.raises(RuntimeError, match="GPU"):
+        cli.check_band(loaded, band_path, index=0, pressure_GPa=5.0, environment={})
+
+    monkeypatch.setattr(cli, "load_mlip_adapter", lambda spec, traj: _CheckAdapter(traj, None))
+    monkeypatch.setattr(
+        cli,
+        "check_saddle",
+        lambda images, calc, **kwargs: PathwayOutcome(
+            status="saddle_validated",
+            images=tuple(images),
+            energies=(0.0, float("nan"), 0.0),
+            barrier=0.5,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "largest_forces",
+        lambda outcome, calc: {"first": None, "highest": 2.0, "last": 0.01},
+    )
+
+    out_path, result = cli.check_band(
+        loaded, band_path, index=0, pressure_GPa=5.0, environment={"CUDA_VISIBLE_DEVICES": "0"}
+    )
+    assert seen_pressures == [5.0]
+    assert "highest image carries a force" in str(result["message"])
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["energies_eV"] == [0.0, None, 0.0]
+
+
+def test_wizard_parsers_reject_nonfinite_overflow_and_tilde_directories() -> None:
+    from reactionflow import wizard
+
+    with pytest.raises(ValueError, match="finite"):
+        wizard._positive(float)("inf")
+    with pytest.raises(ValueError, match="finite"):
+        wizard._positive(float)("nan")
+    with pytest.raises(ValueError, match="too large"):
+        wizard._numbers("0:1e308:1e-308")
+    with pytest.raises(ValueError, match="finite"):
+        wizard._numbers("0:inf:1")
+    with pytest.raises(ValueError, match="too large"):
+        wizard._numbers("0:100000:1")
+    with pytest.raises(ValueError, match="finite"):
+        wizard._keywords("scale=NaN")
+    with pytest.raises(ValueError, match="finite"):
+        wizard._keywords("opts=[1,Infinity]")
+    assert wizard._keywords("scale=0.5 mode=auto") == {"scale": 0.5, "mode": "auto"}
+    with pytest.raises(ValueError, match="relative"):
+        wizard._relative_directory("~/runs")
+    assert wizard._relative_directory("runs") == "runs"
