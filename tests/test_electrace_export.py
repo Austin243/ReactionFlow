@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import numpy as np
 import pytest
 from ase import Atoms
 from ase.io import read, write
@@ -19,8 +18,8 @@ def _images() -> list[Atoms]:
             positions=[[1.0, 1.0, 1.0], [1.9 + offset, 1.0, 1.0]],
             cell=[10.0, 10.0, 10.0],
             pbc=True,
+            info={"atom_ids": [10, 20]},
         )
-        atoms.set_array("atom_id", np.asarray([10, 20]))
         frames.append(atoms)
     return frames
 
