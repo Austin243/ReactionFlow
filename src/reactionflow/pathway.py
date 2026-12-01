@@ -6,7 +6,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
 from itertools import product
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Any
 
 import numpy as np
@@ -210,6 +210,15 @@ class PathwayStep:
     product_bonds: frozenset[Bond]
 
 
+def _check_pressure(pressure_GPa: float | None) -> None:
+    if pressure_GPa is not None and (
+        isinstance(pressure_GPa, bool)
+        or not isinstance(pressure_GPa, Real)
+        or not np.isfinite(pressure_GPa)
+    ):
+        raise ValueError("pressure_GPa must be a finite number or None")
+
+
 def _standard_cell(atoms: Atoms) -> None:
     if (
         not atoms.pbc.all()
@@ -225,10 +234,28 @@ def _standard_cell(atoms: Atoms) -> None:
     atoms.set_cell(cell)
 
 
+def _align_periodic(atoms: Atoms, reference: Atoms, *, variable_cell: bool) -> None:
+    """Shift ``atoms`` by whole lattice vectors to the image nearest ``reference``."""
+
+    if variable_cell:
+        reference_cell = np.asarray(reference.cell)
+        reference_positions = atoms.get_scaled_positions(wrap=False) @ reference_cell
+        difference = reference_positions - reference.positions
+        displacement = find_mic(difference, cell=reference.cell, pbc=True)[0]
+        shifts = np.rint(np.linalg.solve(reference_cell.T, (displacement - difference).T).T)
+        if np.any(shifts):
+            atoms.positions = atoms.positions + shifts @ np.asarray(atoms.cell)
+    elif reference.pbc.any():
+        difference = atoms.positions - reference.positions
+        displacement = find_mic(difference, cell=reference.cell, pbc=reference.pbc)[0]
+        if np.any(np.abs(displacement - difference) > 1e-12):
+            atoms.positions = reference.positions + displacement
+
+
 def _prepare_frames(
     frames: Mapping[int, Atoms], config: PathwayConfig, *, variable_cell: bool
 ) -> dict[int, Atoms]:
-    """Constraint-free copies, each in the first frame's atom order and placed next to it."""
+    """Constraint-free copies in the first frame's atom order, unwrapped step by step."""
 
     frame_numbers = list(frames)
     reactant = canonical_copy(frames[frame_numbers[0]])
@@ -237,6 +264,7 @@ def _prepare_frames(
     if variable_cell:
         _standard_cell(reactant)
     prepared = {frame_numbers[0]: reactant}
+    previous = reactant
     for frame_number in frame_numbers[1:]:
         product = canonical_copy(frames[frame_number])
         product.set_constraint()
@@ -251,13 +279,6 @@ def _prepare_frames(
             raise _EndpointUnresolved("reactant and product periodicity differs")
         if variable_cell:
             _standard_cell(product)
-            reference_positions = product.get_scaled_positions(wrap=False) @ reactant.cell
-            displacement = find_mic(
-                reference_positions - reactant.positions, cell=reactant.cell, pbc=True
-            )[0]
-            product.set_scaled_positions(
-                np.linalg.solve(reactant.cell.T, (reactant.positions + displacement).T).T
-            )
         elif not np.array_equal(reactant.cell, product.cell):
             if not reactant.pbc.all() or reactant.cell.rank < 3 or product.cell.rank < 3:
                 raise _EndpointUnresolved(
@@ -275,12 +296,9 @@ def _prepare_frames(
                 raise _EndpointUnresolved("endpoint cell change exceeds pathway limits")
             product.set_cell(reactant.cell, scale_atoms=True)
 
-        if not variable_cell:
-            displacement = product.positions - reactant.positions
-            if reactant.pbc.any():
-                displacement = find_mic(displacement, cell=reactant.cell, pbc=reactant.pbc)[0]
-            product.positions = reactant.positions + displacement
+        _align_periodic(product, previous, variable_cell=variable_cell)
         prepared[frame_number] = product
+        previous = product
     return prepared
 
 
@@ -363,6 +381,15 @@ def _endpoint_status(
     if outside:
         pairs = ", ".join(f"{first}-{second}" for first, second in sorted(outside)[:5])
         return "unresolved", f"relaxation changed bonds outside the reaction: {pairs}"
+    # Connectivity requires both relaxed endpoints to be unambiguous across the whole cell, so
+    # stop before NEB when a spectator pair sits inside the hysteresis gap.
+    outside_gap = reactant_gap | product_gap
+    if outside_gap:
+        pairs = ", ".join(f"{first}-{second}" for first, second in sorted(outside_gap)[:5])
+        return (
+            "unresolved",
+            f"a relaxed endpoint contains spectator pairs inside the hysteresis gap: {pairs}",
+        )
     return None
 
 
@@ -392,6 +419,28 @@ def _hessian(
     return 0.5 * (hessian + hessian.T)
 
 
+def _internal_tangent(before: Atoms, saddle: Atoms, after: Atoms) -> np.ndarray:
+    """Band displacement across the saddle in its fixed cell, free of uniform cell strain."""
+
+    if (
+        saddle.pbc.any()
+        and not (
+            np.array_equal(before.cell, saddle.cell) and np.array_equal(after.cell, saddle.cell)
+        )
+        and all(
+            np.isfinite(image.cell).all() and image.cell.rank == 3
+            for image in (before, saddle, after)
+        )
+    ):
+        scaled = after.get_scaled_positions(wrap=False) - before.get_scaled_positions(wrap=False)
+        tangent = scaled @ np.asarray(saddle.cell)
+    else:
+        tangent = after.positions - before.positions
+    if saddle.pbc.any():
+        tangent = find_mic(tangent, cell=saddle.cell, pbc=saddle.pbc)[0]
+    return tangent
+
+
 def _validate_frequencies(
     images: Sequence[Atoms], profile: Sequence[float], calculator: Calculator, config: PathwayConfig
 ) -> FrequencyValidation:
@@ -402,9 +451,7 @@ def _validate_frequencies(
         transition_state_index = 1 + int(np.argmax(profile[1:-1]))
         saddle = images[transition_state_index]
         before, after = images[transition_state_index - 1], images[transition_state_index + 1]
-        tangent = after.positions - before.positions
-        if saddle.pbc.any():
-            tangent = find_mic(tangent, cell=saddle.cell, pbc=saddle.pbc)[0]
+        tangent = _internal_tangent(before, saddle, after)
         moves = np.linalg.norm(tangent, axis=1)
         active = np.flatnonzero(moves > _ACTIVE_MOTION_A)
         if len(active) < _MIN_ACTIVE_ATOMS:  # a very local mode: keep the atoms that move most
@@ -613,14 +660,21 @@ def check_saddle(
     """
 
     options = config or PathwayConfig()
+    _check_pressure(pressure_GPa)
     if len(images) < 3:
         raise ValueError("a band needs its two ends and at least one image between them")
     carrying = {"atom_id" in image.arrays or "atom_ids" in image.info for image in images}
     if len(carrying) > 1:
         raise ValueError("some band images carry atom IDs and others do not, so atoms cannot match")
     band = _one_atom_list([canonical_copy(image) for image in images])
-    if pressure_GPa is not None and band[0].cell.rank < 3:
-        raise ValueError("a band checked at a pressure needs a full cell, for its volume")
+    for image in band:
+        image.set_constraint()
+    if pressure_GPa is not None:
+        for image in band:
+            if not image.pbc.all() or not np.isfinite(image.cell).all() or image.cell.rank < 3:
+                raise ValueError(
+                    "a band checked at a pressure needs a fully periodic full cell for every image"
+                )
     energies = []
     for image in band:
         image.calc = calculator
@@ -725,10 +779,7 @@ def refine_pathway(
     intermediates that the frames between its reactant and product relax into.
     """
 
-    if pressure_GPa is not None and (
-        isinstance(pressure_GPa, bool) or not np.isfinite(pressure_GPa)
-    ):
-        raise ValueError("pressure_GPa must be a finite number or None")
+    _check_pressure(pressure_GPa)
     frames = frames or {}
     if not candidate.resolved:
         outcome = PathwayOutcome("unresolved", message="candidate topology was not resolved")
@@ -766,9 +817,24 @@ def _refine_pathway(
             ),
             first,
         )
-        window = {frame: saved[frame] for frame in sorted(saved) if start <= frame <= last}
-        prepared = _prepare_frames(window, options, variable_cell=setup.pressure_GPa is not None)
-        if not set(candidate.atom_ids) <= set(atom_ids(prepared[first])):
+        variable_cell = setup.pressure_GPa is not None
+        use_intermediates = options.split_steps and len(changed) > 1
+
+        def prepare_window(begin: int) -> dict[int, Atoms]:
+            if use_intermediates:
+                window = {frame: saved[frame] for frame in sorted(saved) if begin <= frame <= last}
+            else:
+                window = {begin: saved[begin], last: saved[last]}
+            return _prepare_frames(window, options, variable_cell=variable_cell)
+
+        try:
+            prepared = prepare_window(start)
+        except _EndpointUnresolved:
+            if start == first:
+                raise
+            start = first
+            prepared = prepare_window(start)
+        if not set(candidate.atom_ids) <= set(atom_ids(prepared[start])):
             raise ValueError("candidate atom IDs are missing from its endpoints")
         images = [prepared[start], prepared[last]]
 
@@ -783,7 +849,8 @@ def _refine_pathway(
         ):
             # Bonds away from the event differ between the two frames, so keep the tracker's.
             start = first
-            images[0] = prepared[start]
+            prepared = prepare_window(start)
+            images = [prepared[start], prepared[last]]
             reactant, converged = relaxed(start, "relax_reactant")
         state = _made(reactant, candidate, detector_config) if converged else None
         # The intermediates in the order the trajectory reached them, each with the first frame
@@ -874,7 +941,9 @@ def _refine_step(
         # went between the frames: relaxing the reactant can swing a stretched atom round its
         # partner, and that move added on can land it on a neighbor. Nothing is constrained:
         # every atom and, for NPT, the cell relax.
+        variable_cell = setup.pressure_GPa is not None
         product = frame.copy()
+        _align_periodic(product, reactant, variable_cell=variable_cell)
         start = reactant.get_scaled_positions(wrap=False)
         start[moved] = product.get_scaled_positions(wrap=False)[moved]
         product.set_cell(reactant.cell)
@@ -889,6 +958,7 @@ def _refine_step(
             status, message = endpoint_status
             return _ended(status, images, message), None
 
+        _align_periodic(product, reactant, variable_cell=variable_cell)
         end = product
         images = [reactant]
         images.extend(reactant.copy() for _ in range(options.images - 2))
