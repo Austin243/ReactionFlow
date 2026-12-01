@@ -1,6 +1,6 @@
 # Command-line reference
 
-`reactionflow` has nine commands. This page lists every argument and option of each one and links
+`reactionflow` has ten commands. This page lists every argument and option of each one and links
 to the page that explains it. The [README](../README.md#run-your-own-system) shows the commands in
 the order a campaign uses them.
 
@@ -12,6 +12,7 @@ the order a campaign uses them.
 | [`run`](#run) | Run or resume one trajectory, or an EON search |
 | [`prepare`](#prepare) | Download model files, and install backend packages with `--install` |
 | [`check`](#check) | Test whether a band's highest image is a saddle between its two ends |
+| [`band`](#band) | Refine the step from a reactant to a product, as `run` refines an event |
 | [`scan`](#scan) | Replay saved frames through bond detection without loading the model |
 | [`export-electrace`](#export-electrace) | Lay out a refined band as VASP frame folders for ElecTrace |
 | [`status`](#status) | Summarize trajectories and reactions without changing any run |
@@ -131,6 +132,27 @@ verdict beside the band ([checking a band](pathway-refinement.md#checking-a-band
 | `--pressure PRESSURE` | A pressure in GPa, in place of the trajectory's |
 
 `check` refuses an EON campaign.
+
+## band
+
+```text
+reactionflow band [--index INDEX] [--pressure PRESSURE] --out OUT campaign reactant product
+```
+
+`band` refines one known step from a reactant structure to a product structure without MD, through
+the same endpoint relaxation, band, and saddle check as an event of `run`
+([refining a known step](pathway-refinement.md#refining-a-known-step)).
+
+| Argument | Meaning |
+| --- | --- |
+| `campaign` | An MD campaign, which supplies the model, the bond thresholds, the region radius, and the pathway settings |
+| `reactant` | A structure file ASE can read; `file@N` picks one frame |
+| `product` | The same atoms after the step |
+| `--index INDEX` | The trajectory whose model and pressure to use; a campaign with several needs it |
+| `--pressure PRESSURE` | A pressure in GPa, in place of the trajectory's |
+| `--out OUT` | A folder for this band alone; required |
+
+`band` refuses an EON campaign.
 
 ## scan
 
