@@ -156,8 +156,8 @@ def test_prepare_resolves_one_member_and_published_hash_without_loading_predicto
     }
     monkeypatch.setattr(aimnet2, "_registry", lambda: registry)
 
-    def fetch(url, cache, *, download):
-        calls.append((url, download))
+    def fetch(url, cache, *, download, expected_sha256=None):
+        calls.append((url, download, expected_sha256))
         return backend.path
 
     def unexpected_predictor(*args, **kwargs):
@@ -168,9 +168,10 @@ def test_prepare_resolves_one_member_and_published_hash_without_loading_predicto
     options = {"model": "aimnet2-rxn", "model_index": 2, "cache_dir": str(tmp_path)}
     assert aimnet2.prepare(options) == {"checkpoint": backend.path, "dftd3": backend.data}
     assert aimnet2.prepare(options, download=False)["checkpoint"] == backend.path
+    expected_digest = registry["models"]["aimnet2-rxn_2"]["sha256"]
     assert calls == [
-        ("https://models.example/rxn2.pt", True),
-        ("https://models.example/rxn2.pt", False),
+        ("https://models.example/rxn2.pt", True, expected_digest),
+        ("https://models.example/rxn2.pt", False, expected_digest),
     ]
     backend.path.write_text("corrupt")
     with pytest.raises(ValueError, match="published SHA-256"):
@@ -317,4 +318,52 @@ def test_restart_is_exact_and_binds_model_and_dispersion_data(backend, pressure)
         pytest.raises(ValueError, match="differs from the checkpoint"),
         _adapter(backend).restore(split),
     ):
+        pass
+
+
+def test_corrupt_download_does_not_poison_cache_and_relocated_dftd3_resumes(
+    tmp_path, monkeypatch, backend
+):
+    from io import BytesIO
+
+    from reactionflow.adapters import _model_files as models
+
+    good_bytes = backend.path.read_bytes()
+    registry = {
+        "aliases": {"aimnet2-rxn": "aimnet2-rxn_0"},
+        "models": {
+            "aimnet2-rxn_0": {
+                "url": "https://models.example/rxn0.pt",
+                "sha256": hashlib.sha256(good_bytes).hexdigest(),
+            }
+        },
+    }
+    monkeypatch.setattr(aimnet2, "_registry", lambda: registry)
+
+    def response(data: bytes):
+        stream = BytesIO(data)
+        stream.headers = {"Content-Length": str(len(data))}
+        return stream
+
+    cache_dir = tmp_path / "cache"
+    options = {"model": "aimnet2-rxn", "cache_dir": str(cache_dir), "device": "cpu"}
+    monkeypatch.setattr(models, "urlopen", lambda *args, **kwargs: response(b"corrupt"))
+    with pytest.raises(ValueError, match="SHA-256"):
+        aimnet2.prepare(options, download=True)
+    assert not any(path.is_dir() for path in (cache_dir / "aimnet2").iterdir())
+
+    monkeypatch.setattr(models, "urlopen", lambda *args, **kwargs: response(good_bytes))
+    prepared = aimnet2.prepare(options, download=True)
+    assert prepared["checkpoint"].read_bytes() == good_bytes
+
+    # Moving dftd3_data.pt into a new virtualenv with identical bytes still resumes cleanly.
+    adapter = _adapter(backend)
+    with adapter.start(_atoms()) as runtime:
+        runtime.run(1)
+        checkpoint = runtime.snapshot()
+    moved_d3 = tmp_path / "venv2" / "dftd3_data.pt"
+    moved_d3.parent.mkdir()
+    moved_d3.write_bytes(backend.data.read_bytes())
+    monkeypatch.setattr(aimnet2, "_package_file", lambda _relative: moved_d3)
+    with _adapter(backend).restore(checkpoint):
         pass

@@ -10,10 +10,26 @@ import shutil
 from collections.abc import Mapping
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import HTTPRedirectHandler, build_opener
 from uuid import uuid4
 
 from .._durable import ensure_directory, file_digest, publishing, sync_directory
+
+
+class _HTTPSOnlyRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise ValueError("pretrained model downloads cannot redirect to a non-HTTPS URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTPS_OPENER = build_opener(_HTTPSOnlyRedirectHandler)
+
+
+def urlopen(url: str, timeout: float = 60):
+    if not url.lower().startswith("https://"):
+        raise ValueError("pretrained model downloads require an HTTPS URL")
+    return _HTTPS_OPENER.open(url, timeout=timeout)
 
 
 def check_paths(options: Mapping[str, object], names: tuple[str, ...], message: str) -> None:
@@ -50,12 +66,15 @@ def model_cache(options: Mapping[str, object], backend: str) -> Path:
     return root / backend
 
 
-def _cached_file(root: Path, url: str) -> Path:
+def _cached_file(root: Path, url: str, expected_sha256: str | None = None) -> Path:
     try:
         manifest = json.loads((root / "source.json").read_text(encoding="utf-8"))
         path = root / "model"
-        if manifest["url"] != url or file_digest(path) != manifest["sha256"]:
+        digest = file_digest(path)
+        if manifest["url"] != url or digest != manifest["sha256"]:
             raise ValueError("model source or checksum differs")
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise ValueError("cached model differs from the expected SHA-256")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ValueError(f"cached model failed integrity verification: {root}") from error
     # A previous publish may have renamed the bundle before its parent sync failed.
@@ -63,7 +82,13 @@ def _cached_file(root: Path, url: str) -> Path:
     return path
 
 
-def cached_download(url: str, cache_dir: Path, *, download: bool) -> Path:
+def cached_download(
+    url: str,
+    cache_dir: Path,
+    *,
+    download: bool,
+    expected_sha256: str | None = None,
+) -> Path:
     """Publish one complete URL/checksum/weight bundle, serializing concurrent setup."""
 
     if not url.startswith("https://"):
@@ -71,7 +96,7 @@ def cached_download(url: str, cache_dir: Path, *, download: bool) -> Path:
     key = hashlib.sha256(url.encode()).hexdigest()
     final = cache_dir / key
     if final.exists():
-        return _cached_file(final, url)
+        return _cached_file(final, url, expected_sha256)
     if not download:
         raise FileNotFoundError(
             "model is not cached; run 'reactionflow prepare campaign.json' "
@@ -81,11 +106,19 @@ def cached_download(url: str, cache_dir: Path, *, download: bool) -> Path:
     with (cache_dir / f".{key}.lock").open("a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if final.exists():
-            return _cached_file(final, url)
+            return _cached_file(final, url, expected_sha256)
         temporary = cache_dir / f".{key}-{uuid4().hex}.tmp"
         with publishing(temporary, final):
             path = temporary / "model"
             with urlopen(url, timeout=60) as response, path.open("wb") as handle:
+                try:
+                    final_url = response.geturl()
+                except AttributeError:
+                    final_url = getattr(response, "url", url)
+                if isinstance(final_url, str) and not final_url.lower().startswith("https://"):
+                    raise ValueError(
+                        "pretrained model downloads cannot redirect to a non-HTTPS URL"
+                    )
                 expected_size = response.headers.get("Content-Length")
                 shutil.copyfileobj(response, handle)
                 if expected_size is not None and handle.tell() != int(expected_size):
@@ -94,8 +127,13 @@ def cached_download(url: str, cache_dir: Path, *, download: bool) -> Path:
                     )
             if path.stat().st_size == 0:
                 raise ValueError("model download returned an empty file")
+            digest = file_digest(path)
+            if expected_sha256 is not None and digest != expected_sha256:
+                raise ValueError(
+                    f"model download SHA-256 {digest} does not match expected {expected_sha256}"
+                )
             (temporary / "source.json").write_text(
-                json.dumps({"url": url, "sha256": file_digest(path)}, sort_keys=True) + "\n",
+                json.dumps({"url": url, "sha256": digest}, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
     return final / "model"

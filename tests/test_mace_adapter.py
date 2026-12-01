@@ -488,3 +488,21 @@ def test_catalog_is_available_without_optional_packages_and_reports_actual_mh1_h
         "polar-1-m",
         "polar-1-l",
     }
+
+
+def test_polar_stress_rejects_nonperiodic_cell_and_external_field_validates(tmp_path, backend):
+    adapter = mace.create_adapter(
+        trajectory=_trajectory(pressure=None),
+        options={"family": "polar", "checkpoint": str(_checkpoint(tmp_path)), "device": "cpu"},
+    )
+    calculator = adapter._new_calculator()
+    molecular = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.7, 0.0, 0.0]])
+    molecular.info.update(charge=0, spin=1)
+    with pytest.raises(ValueError, match="fully periodic nonzero cell"):
+        calculator.get_stress(molecular)
+    assert calculator.inner.calculations == 0
+
+    for bad_field in ([1.0, 2.0], [0.0, 0.0, float("inf")], "not-a-vector", None):
+        molecular.info["external_field"] = bad_field
+        with pytest.raises(ValueError, match="finite three-vector"):
+            adapter.external_field(molecular)

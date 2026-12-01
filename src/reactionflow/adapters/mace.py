@@ -160,11 +160,20 @@ def _require_polar() -> None:
         ) from error
 
 
-def _polar_inputs(atoms: Atoms) -> tuple[int, int, tuple[float, ...]]:
-    require_charge_and_spin(atoms, "MACE-POLAR")
-    field = np.asarray(atoms.info.get("external_field", [0.0, 0.0, 0.0]), dtype=float)
+def _external_field(atoms: Atoms) -> np.ndarray:
+    raw = atoms.info.get("external_field", [0.0, 0.0, 0.0])
+    try:
+        field = np.asarray(raw, dtype=float)
+    except (TypeError, ValueError) as error:
+        raise ValueError("MACE-POLAR external_field must be a finite three-vector") from error
     if field.shape != (3,) or not np.isfinite(field).all():
         raise ValueError("MACE-POLAR external_field must be a finite three-vector")
+    return field
+
+
+def _polar_inputs(atoms: Atoms) -> tuple[int, int, tuple[float, ...]]:
+    require_charge_and_spin(atoms, "MACE-POLAR")
+    field = _external_field(atoms)
     return int(atoms.info["charge"]), int(atoms.info["spin"]), tuple(map(float, field))
 
 
@@ -189,9 +198,15 @@ class _NumericalPolarStressCalculator(Calculator):
         return changes
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
-        signature = _polar_inputs(atoms if atoms is not None else self.atoms)
-        if "stress" in properties and self.dtype != "float64":
-            raise ValueError("MACE-POLAR numerical stress requires dtype='float64'")
+        target = atoms if atoms is not None else self.atoms
+        signature = _polar_inputs(target)
+        if "stress" in properties:
+            if self.dtype != "float64":
+                raise ValueError("MACE-POLAR numerical stress requires dtype='float64'")
+            if not target.pbc.all() or target.cell.rank != 3 or target.get_volume() <= 0:
+                raise ValueError(
+                    "MACE-POLAR numerical stress requires a fully periodic nonzero cell"
+                )
         super().calculate(atoms, properties, system_changes)
         self.results = {}
         probe = self.atoms.copy()
@@ -235,7 +250,7 @@ class MACEAdapter(TorchModelAdapter):
     def external_field(self, atoms: Atoms) -> np.ndarray:
         if self.options.get("family") != "polar":
             return np.zeros(3)
-        return np.asarray(atoms.info.get("external_field", [0.0, 0.0, 0.0]), dtype=float)
+        return _external_field(atoms)
 
     def _new_calculator(self) -> Calculator:
         require_package("mace-torch", MACE_VERSION, "mace")

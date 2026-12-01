@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import platform
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from copy import deepcopy
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, packages_distributions, version
 from pathlib import Path
@@ -52,6 +54,12 @@ def _optional_positive_float(value: object, name: str) -> float | None:
     return None if value is None else _positive_float(value, name)
 
 
+def _bool_option(value: object, name: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a boolean")
+    return value
+
+
 # Calculator fields that describe the software and hardware rather than the potential. A restore
 # continues when only these differ, and the run records the change; any other difference refuses.
 ENVIRONMENT_FIELDS = frozenset(
@@ -67,7 +75,6 @@ ENVIRONMENT_FIELDS = frozenset(
         "ase_runtime_source_sha256",
         "integrator_source_sha256",
         "torch_version",
-        "device",
         "num_threads",
         "num_interop_threads",
         "cublas_workspace_config",
@@ -77,6 +84,23 @@ ENVIRONMENT_FIELDS = frozenset(
         "compute_capability",
     }
 )
+
+
+def _model_file_digests(value: object) -> object:
+    """Compare recorded model files by content hash so path relocation alone does not refuse."""
+
+    if not isinstance(value, Mapping):
+        return value
+    if not value:
+        return {}
+    if all(
+        isinstance(entry, Mapping) and set(entry.keys()) == {"path", "sha256"}
+        for entry in value.values()
+    ):
+        return {role: entry["sha256"] for role, entry in value.items()}
+    if all(isinstance(entry, str) for entry in value.values()):
+        return Counter(value.values())
+    return value
 
 
 def _differences(recorded: ComponentState, current: ComponentState) -> str:
@@ -100,7 +124,13 @@ def _same_potential(recorded: ComponentState, current: ComponentState) -> bool:
     ):
         return False
     keys = (recorded.metadata.keys() | current.metadata.keys()) - ENVIRONMENT_FIELDS
-    return all(recorded.metadata.get(key) == current.metadata.get(key) for key in keys)
+    for key in keys:
+        before, after = recorded.metadata.get(key), current.metadata.get(key)
+        if key == "model_files":
+            before, after = _model_file_digests(before), _model_file_digests(after)
+        if before != after:
+            return False
+    return True
 
 
 def _string_sequence(value: object, name: str) -> tuple[str, ...]:
@@ -153,11 +183,18 @@ class ASELangevinBAOABAdapter:
 
     def _dynamics(self, atoms: Atoms, calculator: Calculator) -> LangevinBAOAB:
         conditions = self.trajectory.conditions
+        hydrostatic = _bool_option(conditions.get("hydrostatic", True), "hydrostatic")
+        zero_total_momentum = _bool_option(
+            conditions.get("zero_total_momentum", True), "zero_total_momentum"
+        )
+        disable_cell_langevin = _bool_option(
+            conditions.get("disable_cell_langevin", False), "disable_cell_langevin"
+        )
         if self.trajectory.pressure_GPa is not None and self.external_field(atoms).any():
             # SSNEB rotates each endpoint cell into lower-triangular form but cannot rotate the
             # field with it, so the cell must start in that form and keep its shape.
             _, rotation = atoms.cell.standard_form()
-            if not conditions.get("hydrostatic", True) or not np.allclose(rotation, np.eye(3)):
+            if not hydrostatic or not np.allclose(rotation, np.eye(3)):
                 raise ValueError(
                     "an external field under pressure needs hydrostatic NPT and a "
                     "lower-triangular cell; rotate the structure and field together first"
@@ -168,7 +205,7 @@ class ASELangevinBAOABAdapter:
             MaxwellBoltzmannDistribution(
                 atoms, temperature_K=self.trajectory.temperature_K, rng=rng
             )
-            if conditions.get("zero_total_momentum", True):
+            if zero_total_momentum:
                 Stationary(atoms, preserve_temperature=True)
         pressure = self.trajectory.pressure_GPa
         return LangevinBAOAB(
@@ -176,7 +213,7 @@ class ASELangevinBAOABAdapter:
             timestep=self.trajectory.timestep_fs * units.fs,
             temperature_K=self.trajectory.temperature_K,
             externalstress=None if pressure is None else -pressure * units.GPa,
-            hydrostatic=bool(conditions.get("hydrostatic", True)),
+            hydrostatic=hydrostatic,
             T_tau=_positive_float(conditions.get("thermostat_tau_fs", 100.0), "thermostat_tau_fs")
             * units.fs,
             P_tau=(
@@ -186,7 +223,7 @@ class ASELangevinBAOABAdapter:
                 * units.fs
             ),
             P_mass=_optional_positive_float(conditions.get("barostat_mass"), "barostat_mass"),
-            disable_cell_langevin=bool(conditions.get("disable_cell_langevin", False)),
+            disable_cell_langevin=disable_cell_langevin,
             rng=rng,
             logfile=None,
         )
@@ -194,8 +231,8 @@ class ASELangevinBAOABAdapter:
     @contextmanager
     def start(self, atoms: Atoms) -> Iterator[_ASERuntime]:
         with self._lease() as (calculator, state):
-            dynamics = self._dynamics(atoms, calculator)
             try:
+                dynamics = self._dynamics(atoms, calculator)
                 yield _ASERuntime(dynamics, state)
             finally:
                 atoms.calc = None
@@ -208,11 +245,13 @@ class ASELangevinBAOABAdapter:
                     "calculator differs from the checkpoint: "
                     + _differences(snapshot.calculator, state)
                 )
-            dynamics = restore_langevin_baoab(snapshot.atoms, calculator, snapshot.dynamics)
+            atoms = snapshot.atoms.copy()
+            atoms.info = deepcopy(snapshot.atoms.info)
             try:
+                dynamics = restore_langevin_baoab(atoms, calculator, snapshot.dynamics)
                 yield _ASERuntime(dynamics, state)
             finally:
-                snapshot.atoms.calc = None
+                atoms.calc = None
 
     @contextmanager
     def calculator(self, _stage: str) -> Iterator[Calculator]:
@@ -233,7 +272,7 @@ class ASECalculatorAdapter(ASELangevinBAOABAdapter):
             raise TypeError("calculator_kwargs must be an object with string keys")
         super().__init__(trajectory=trajectory)
         self.calculator_factory = factory
-        self.calculator_kwargs = dict(kwargs)
+        self.calculator_kwargs = deepcopy(dict(kwargs))
         files = _string_sequence(options.get("model_files", []), "model_files")
         self.model_files = tuple(Path(item).expanduser().resolve() for item in files)
         self.packages = _string_sequence(options.get("packages", []), "packages")
@@ -270,25 +309,30 @@ class ASECalculatorAdapter(ASELangevinBAOABAdapter):
         return versions
 
     def _calculator_state(
-        self, module: Any, calculator: Calculator, torch_environment: Mapping[str, object]
+        self,
+        module: Any,
+        calculator: Calculator,
+        hashes: Mapping[str, str],
+        torch_environment: Mapping[str, object],
     ) -> ComponentState:
         calculator_type = f"{type(calculator).__module__}:{type(calculator).__qualname__}"
-        if self._contract is not None:
-            if self._contract.metadata["calculator_type"] != calculator_type:
-                raise TypeError("ASE calculator factory returned a different calculator type")
-            return self._contract
+        if (
+            self._contract is not None
+            and self._contract.metadata["calculator_type"] != calculator_type
+        ):
+            raise TypeError("ASE calculator factory returned a different calculator type")
         module_file = getattr(module, "__file__", None)
         source_path = None if module_file is None else Path(module_file).resolve()
         source_sha256 = (
             None if source_path is None or not source_path.is_file() else file_digest(source_path)
         )
-        self._contract = ComponentState(
+        state = ComponentState(
             kind="reactionflow.ase-calculator",
             metadata={
                 "factory": self.calculator_factory,
                 "calculator_type": calculator_type,
-                "calculator_kwargs": self.calculator_kwargs,
-                "model_files": self._model_file_hashes(),
+                "calculator_kwargs": deepcopy(self.calculator_kwargs),
+                "model_files": dict(hashes),
                 "package_versions": self._package_versions(module.__name__),
                 "factory_source": None if source_path is None else str(source_path),
                 "factory_source_sha256": source_sha256,
@@ -298,33 +342,44 @@ class ASECalculatorAdapter(ASELangevinBAOABAdapter):
                 **torch_environment,
             },
         )
-        return self._contract
+        if self._contract is not None and state != self._contract:
+            raise ValueError("model or inference environment changed during the run")
+        self._contract = state
+        return state
 
     @contextmanager
     def _lease(self) -> Iterator[tuple[Calculator, ComponentState]]:
-        self._model_file_hashes()
+        hashes = self._model_file_hashes()
         module_name, factory_name = self.calculator_factory.split(":", 1)
         module = import_module(module_name)
         factory = getattr(module, factory_name, None)
         if not callable(factory):
             raise TypeError(f"ASE calculator factory {self.calculator_factory!r} is not callable")
-        torch_environment: Mapping[str, object] = {}
+        torch = None
+        kwargs = deepcopy(self.calculator_kwargs)
         if self.torch_device is None:
-            calculator = factory(**self.calculator_kwargs)
+            calculator = factory(**kwargs)
         else:
             from ._torch import _load_torch, _preserve_rng, _torch_environment
 
             torch = _load_torch(self.torch_device)
             with _preserve_rng(torch):
-                calculator = factory(**self.calculator_kwargs)
-            torch_environment = _torch_environment(torch, self.torch_device)
-        if not isinstance(calculator, Calculator):
-            raise TypeError(
-                f"ASE calculator factory {self.calculator_factory!r} returned "
-                f"{type(calculator).__name__}, not an ASE Calculator"
-            )
-        state = self._calculator_state(module, calculator, torch_environment)
+                calculator = factory(**kwargs)
         try:
+            if not isinstance(calculator, Calculator):
+                raise TypeError(
+                    f"ASE calculator factory {self.calculator_factory!r} returned "
+                    f"{type(calculator).__name__}, not an ASE Calculator"
+                )
+            torch_environment: Mapping[str, object] = (
+                {} if torch is None else _torch_environment(torch, self.torch_device)
+            )
+            if any(
+                not path.is_file() or file_digest(path) != hashes[str(path)]
+                for path in self.model_files
+            ):
+                raise ValueError("model files changed while the calculator was being constructed")
+            state = self._calculator_state(module, calculator, hashes, torch_environment)
             yield calculator, state
         finally:
             close = getattr(calculator, "close", None)

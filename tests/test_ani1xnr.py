@@ -254,3 +254,37 @@ def test_submitted_copy_resolves_checkout_from_slurm_submit_dir(tmp_path) -> Non
     assert model_cache == str(repository / ".cache/models")
     assert str(executable) in command
     assert str(campaign) in command
+
+
+def test_ani1xnr_validates_bounds_and_stages_verified_downloads(tmp_path, monkeypatch) -> None:
+    import sys
+    from types import ModuleType
+
+    monkeypatch.setattr(ani1xnr, "require_package", lambda *args: None)
+    with pytest.raises(ValueError, match="cache_dir"):
+        ani1xnr.prepare({"cache_dir": "relative"})
+    with pytest.raises(ValueError, match="0 to 7"):
+        ani1xnr.prepare({"cache_dir": str(tmp_path), "model_index": 8})
+
+    good = b"verified-ani1xnr-weights"
+    monkeypatch.setattr(ani1xnr, "MODEL_SHA256", hashlib.sha256(good).hexdigest())
+    payloads = iter([b"corrupt-weights", good])
+
+    def fake_download(*, local_dir, filename, **_kwargs):
+        target = Path(local_dir) / filename
+        target.write_bytes(next(payloads))
+        return str(target)
+
+    hub = ModuleType("huggingface_hub")
+    hub.hf_hub_download = fake_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+
+    options = {"cache_dir": str(tmp_path)}
+    with pytest.raises(ValueError, match="SHA-256"):
+        ani1xnr.prepare(options, download=True)
+    cached = tmp_path / "ani1xnr/StateDicts/ani1xnr.pt"
+    assert not cached.exists()
+
+    files = ani1xnr.prepare(options, download=True)
+    assert files["checkpoint"] == cached
+    assert cached.read_bytes() == good
