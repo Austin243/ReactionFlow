@@ -113,10 +113,12 @@ def _registry() -> dict[str, Any]:
 
 
 def _cached_revision(path: Path, cache: Path, repo_id: str) -> str:
-    # Keep the cache snapshot path here: resolving its symlink first loses the revision.
-    snapshots = cache / ("models--" + repo_id.replace("/", "--")) / "snapshots"
+    # Keep the file entry unresolved: resolving its symlink first loses the snapshot revision,
+    # while resolving its parent directory normalizes symlinks in cache_dir itself.
+    snapshots = cache.resolve() / ("models--" + repo_id.replace("/", "--")) / "snapshots"
+    resolved_parent = path.parent.resolve()
     try:
-        revision = path.relative_to(snapshots).parts[0]
+        revision = resolved_parent.relative_to(snapshots).parts[0]
     except (ValueError, IndexError) as error:
         raise ValueError(
             "UMA checkpoint did not resolve to a Hugging Face cache snapshot"

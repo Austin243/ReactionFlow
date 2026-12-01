@@ -146,3 +146,37 @@ def test_cache_path_is_explicit_and_backend_scoped(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="absolute"):
         models.model_cache({"cache_dir": "relative"}, "mace")
+
+
+def test_redirect_downgrade_and_expected_sha256_fail_before_publishing(tmp_path, monkeypatch):
+    import hashlib
+    from urllib.request import Request
+
+    handler = models._HTTPSOnlyRedirectHandler()
+    request = Request("https://models.example/model.pt")
+    with pytest.raises(ValueError, match="non-HTTPS"):
+        handler.redirect_request(request, None, 302, "Found", {}, "http://models.example/model.pt")
+
+    class Downgraded(BytesIO):
+        headers: ClassVar[dict[str, str]] = {"Content-Length": "7"}
+
+        def geturl(self):
+            return "http://models.example/model.pt"
+
+    url = "https://models.example/model.pt"
+    monkeypatch.setattr(models, "urlopen", lambda *args, **kwargs: Downgraded(b"payload"))
+    with pytest.raises(ValueError, match="non-HTTPS"):
+        models.cached_download(url, tmp_path, download=True)
+    assert not any(path.is_dir() for path in tmp_path.iterdir())
+
+    expected = hashlib.sha256(b"good weights").hexdigest()
+    monkeypatch.setattr(models, "urlopen", lambda *args, **kwargs: _response(b"bad weights"))
+    with pytest.raises(ValueError, match="SHA-256"):
+        models.cached_download(url, tmp_path, download=True, expected_sha256=expected)
+    assert not any(path.is_dir() for path in tmp_path.iterdir())
+
+    monkeypatch.setattr(models, "urlopen", lambda *args, **kwargs: _response(b"good weights"))
+    cached = models.cached_download(url, tmp_path, download=True, expected_sha256=expected)
+    assert cached.read_bytes() == b"good weights"
+    with pytest.raises(ValueError, match="integrity"):
+        models.cached_download(url, tmp_path, download=False, expected_sha256="0" * 64)

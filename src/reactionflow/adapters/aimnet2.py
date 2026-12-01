@@ -105,10 +105,19 @@ def prepare(options: Mapping[str, Any], *, download: bool = True) -> dict[str, P
         family = registry["aliases"][options["model"]].rsplit("_", 1)[0]
         key = f"{family}_{options.get('model_index', 0)}"
         spec = registry["models"][key]
-        checkpoint = cached_download(
-            spec["url"], model_cache(options, "aimnet2"), download=download
-        )
-        if spec.get("sha256") and file_digest(checkpoint) != spec["sha256"]:
+        expected_sha256 = spec.get("sha256")
+        if expected_sha256:
+            checkpoint = cached_download(
+                spec["url"],
+                model_cache(options, "aimnet2"),
+                download=download,
+                expected_sha256=expected_sha256,
+            )
+        else:
+            checkpoint = cached_download(
+                spec["url"], model_cache(options, "aimnet2"), download=download
+            )
+        if expected_sha256 and file_digest(checkpoint) != expected_sha256:
             raise ValueError(f"AIMNet2 checkpoint differs from the published SHA-256 for {key}")
     files = {"checkpoint": checkpoint, "dftd3": _package_file("dftd3_data.pt")}
     for name, path in files.items():

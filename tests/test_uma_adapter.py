@@ -420,3 +420,13 @@ def test_named_model_task_matrix_prepares_one_revision(tmp_path, package, hub, m
     files = uma.prepare(_named_options(tmp_path, model=model, task=task))
     assert set(files) == {"checkpoint", "atom_refs", "form_elem_refs"}
     assert [call["revision"] for call in hub.calls] == [None, "a" * 40, "a" * 40]
+
+
+def test_prepare_handles_symlinked_cache_directory(tmp_path, package, hub):
+    real_root = tmp_path / "cache"
+    real_root.mkdir(parents=True, exist_ok=True)
+    link_root = tmp_path / "cache-link"
+    link_root.symlink_to(real_root)
+    files = uma.prepare(_named_options(tmp_path, cache_dir=str(link_root)))
+    assert set(files) == {"checkpoint", "atom_refs", "form_elem_refs"}
+    assert all(path.is_file() for path in files.values())
