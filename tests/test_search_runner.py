@@ -241,8 +241,6 @@ def test_out_of_window_reverse_process_does_not_reset_product_confidence(tmp_pat
     # so step 0 moves to state 1). State 1's lowest exit is 1 -> 0 at 0.5 eV (window up to 1.02 eV),
     # so a new 0.9 eV saddle 1 -> 0 enters state 1's table while lying outside state 0's window.
     class AsymmetricWindows(TwoStates):
-        energies = {0: 0.0, 1: 0.0, 2: 0.0}
-
         def relax(self, atoms):
             return at(atoms, 0), 0.0
 

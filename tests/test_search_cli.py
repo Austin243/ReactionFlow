@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import fcntl
 import json
+import subprocess
+import sys
 from typing import ClassVar
 
 import numpy as np
@@ -283,6 +285,19 @@ def test_lock_contention_and_bad_rank_keep_last_error_and_eon_output_flushes(tmp
     assert last_error.read_text() == saved
 
     log = tmp_path / "eon.log"
-    with search_cli._eon_output(log):
-        print("buffered line", end="")
-    assert "buffered line" in log.read_text()
+    script = (
+        "from pathlib import Path; "
+        "from reactionflow.search.cli import _eon_output; "
+        f"log = Path({str(log)!r});\n"
+        "with _eon_output(log):\n"
+        "    print('buffered line', end='')\n"
+        "print('after')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.stdout == "after\n"
+    assert log.read_text() == "buffered line"

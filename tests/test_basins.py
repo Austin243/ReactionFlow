@@ -346,7 +346,7 @@ def test_joined_exit_in_known_basin_registers_on_start_side_without_double_count
     def shared_saddle(atoms: Atoms) -> Atoms:
         saddle = place(atoms, "C")
         midpoint = (place(atoms, "B").positions + place(atoms, "C").positions) / 2
-        saddle.positions = midpoint + [0, 0, 0.3]
+        saddle.positions = midpoint + np.array([0.0, 0.0, 0.3])
         return saddle
 
     class KnownBasinJoined(Conformers):
@@ -381,7 +381,7 @@ def test_joined_exit_in_known_basin_registers_on_start_side_without_double_count
             else:
                 saddle = place(atoms, product)
                 midpoint = (saddle.positions + place(atoms, origin).positions) / 2
-                saddle.positions = midpoint + [0, 0, 0.3]
+                saddle.positions = midpoint + np.array([0.0, 0.0, 0.3])
             return ProcessResult(
                 "good",
                 "",
