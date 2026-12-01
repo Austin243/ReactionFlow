@@ -229,10 +229,17 @@ def test_validate_refuses_a_malformed_detector_block_as_in_an_md_campaign(tmp_pa
         ["Cu-H"],
         {"radius": 2},
         {"form_scale": 1.4},
+        {"form_scale": True},
+        {"break_scale": "inf"},
         {"persistence_frames": 0},
+        {"pair_thresholds": None},
+        {"pair_thresholds": ["Cu-H"]},
         {"pair_thresholds": {"Cu-Q": [0.1, 0.2]}},
         {"pair_thresholds": {"Cu-H": [0.2, 0.1]}},
         {"pair_thresholds": {"Cu-H": [0.1]}},
+        {"pair_thresholds": {"Cu-H": [0.1, "inf"]}},
+        {"pair_thresholds": {"Cu-H": [0.1, True]}},
+        {"pair_thresholds": {"C-O": [0.1, 0.2], "O-C": [1.5, 1.8]}},
     ):
         with pytest.raises(ValueError, match="detector"):
             validate("eon", malformed)

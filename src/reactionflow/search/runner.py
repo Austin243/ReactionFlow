@@ -21,7 +21,7 @@ from ase.io.jsonio import encode
 from .._durable import ensure_directory, file_digest, publish, sync_directory
 from ..detection import BondDetectorConfig, canonical_copy
 from .akmc import AKMCConfig, basin_escape, confidence, in_window, kmc_step, rate
-from .eon import NOT_CONNECTED, ProcessResult, validate_start
+from .eon import NOT_CONNECTED, ProcessResult, _detector_contract, validate_start
 from .labels import bond_changes, reversed_changes
 from .records import SearchStore
 
@@ -383,6 +383,13 @@ def run_exploration(
 
     config = config or AKMCConfig()
     detector = detector or BondDetectorConfig()
+    detector_contract = _detector_contract(detector)
+    backend_detector = getattr(backend, "detector", None)
+    if (
+        isinstance(backend_detector, BondDetectorConfig)
+        and _detector_contract(backend_detector) != detector_contract
+    ):
+        raise ValueError("backend detector settings do not match run_exploration detector")
     root = Path(root).resolve()
     ensure_directory(root)
     with (root / ".search.lock").open("a+") as lock:
@@ -402,9 +409,9 @@ def run_exploration(
                 for name in ("runner.py", "akmc.py", "labels.py", "records.py")
             },
         }
-        if detector != BondDetectorConfig():
+        if detector_contract != _detector_contract(BondDetectorConfig()):
             # Left out at the defaults, which a contract with no such entry has always meant.
-            expected["detector"] = detector.to_dict()
+            expected["detector"] = detector_contract
         # Normalize JSON-shaped contracts before comparing a freshly loaded checkpoint.
         expected = json.loads(encode(expected))
         _bind_contract(root, expected)

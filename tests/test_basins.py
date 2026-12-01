@@ -305,10 +305,19 @@ def test_basin_mode_is_part_of_the_contract(tmp_path):
 def test_detector_settings_are_part_of_the_contract(tmp_path):
     state = run(tmp_path / "set", Conformers(), atoms=ON_CU, detector=NO_CU_H)
     assert run(tmp_path / "set", Conformers(), atoms=ON_CU, detector=NO_CU_H) == state
+    # persistence_frames counts MD frames only, so changing it does not change the contract.
+    set_contract = json.loads((tmp_path / "set" / "search-contract.json").read_text())
+    assert "persistence_frames" not in set_contract["detector"]
+    same_distances = BondDetectorConfig(pair_thresholds={"Cu-H": (0.1, 0.2)}, persistence_frames=5)
+    assert run(tmp_path / "set", Conformers(), atoms=ON_CU, detector=same_distances) == state
     wider = BondDetectorConfig(pair_thresholds={"Cu-H": (0.1, 0.3)})
     for changed in (None, wider):
         with pytest.raises(ValueError, match="changed"):
             run(tmp_path / "set", Conformers(), atoms=ON_CU, detector=changed)
+    backend = Conformers()
+    backend.detector = wider
+    with pytest.raises(ValueError, match="detector"):
+        run(tmp_path / "set", backend, atoms=ON_CU, detector=NO_CU_H)
     run(tmp_path / "default", Conformers(), atoms=ON_CU)
     with pytest.raises(ValueError, match="changed"):
         run(tmp_path / "default", Conformers(), atoms=ON_CU, detector=NO_CU_H)
@@ -316,6 +325,8 @@ def test_detector_settings_are_part_of_the_contract(tmp_path):
     contract = json.loads((tmp_path / "default" / "search-contract.json").read_text())
     assert set(contract) == {"initial_sha256", "model_and_backend", "akmc", "search_code"}
     run(tmp_path / "default", Conformers(), atoms=ON_CU, detector=BondDetectorConfig())
+    only_persistence = BondDetectorConfig(persistence_frames=5)
+    run(tmp_path / "default", Conformers(), atoms=ON_CU, detector=only_persistence)
 
 
 def test_basins_setting_is_validated():

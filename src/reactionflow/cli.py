@@ -306,13 +306,14 @@ def _scan_settings(
     if persistence is None:
         persistence = base.detector.persistence_frames
     try:
+        thresholds = dict(base.detector.pair_thresholds)
+        for pair, form, breaking in arguments.pair:
+            one = {pair: (float(form), float(breaking))}
+            thresholds.update(replace(base.detector, pair_thresholds=one).pair_thresholds)
         detector = replace(
             base.detector,
             persistence_frames=persistence,
-            pair_thresholds={
-                **base.detector.pair_thresholds,
-                **{pair: (form, breaking) for pair, form, breaking in arguments.pair},
-            },
+            pair_thresholds=thresholds,
         )
     except (TypeError, ValueError) as error:
         parser.error(str(error))

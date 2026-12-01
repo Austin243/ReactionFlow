@@ -422,6 +422,12 @@ def _moved(atoms: Atoms, positions: np.ndarray) -> Atoms:
     return moved
 
 
+def _detector_contract(detector: BondDetectorConfig) -> dict[str, Any]:
+    """Bond-distance settings that affect EON searches and labels, omitting MD persistence."""
+
+    return {k: v for k, v in detector.to_dict().items() if k != "persistence_frames"}
+
+
 class EONBackend:
     """EON on one caller-owned calculator, in eV, Å and atomic mass units. A guided search takes
     its bonds from `detector`, by default the distances of MD reaction detection."""
@@ -446,13 +452,17 @@ class EONBackend:
 
     @property
     def contract(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "backend": "pyeonclient",
             "version": EON_VERSION,
             # Where EON's log goes does not change any result.
             "settings": {k: v for k, v in asdict(self.settings).items() if k != "log"},
             "source_sha256": file_digest(Path(__file__)),
         }
+        detector = _detector_contract(self.detector)
+        if detector != _detector_contract(BondDetectorConfig()):
+            data["detector"] = detector
+        return data
 
     def _parameters(
         self, *, seed: int, rotation: bool, center: int = 0, radius: float = 0.0, size: float = 0.0
