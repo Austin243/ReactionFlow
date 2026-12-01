@@ -156,7 +156,7 @@ def visible_gpu(environment: Mapping[str, str] | None = None) -> str:
 
 def _several_frames(path: Path) -> bool:
     try:
-        return len(read(path, index=slice(0, 2))) > 1
+        return len(read(path, index=slice(0, 2), do_not_split_by_at_sign=True)) > 1
     except Exception:  # a format that reads one image and takes no slice
         return False
 
@@ -317,6 +317,7 @@ def refine_band(
     *,
     index: int,
     pressure_GPa: float | None,
+    environment: Mapping[str, str] | None = None,
 ) -> tuple[Path, dict[str, object]]:
     """Refine the step from one structure to another with one trajectory's model, as ``run`` refines
     an event, and write to ``out`` what a trajectory's folder holds for that event.
@@ -325,6 +326,8 @@ def refine_band(
     refined, and published by the code a run uses, with the campaign's settings.
     """
 
+    if out.exists() and not out.is_dir():
+        raise FileExistsError(f"{out} already exists and is not a folder")
     pathway = out / "pathways" / _BAND
     if pathway.exists():
         raise FileExistsError(f"{pathway} already holds a band, and a result is never overwritten")
@@ -333,10 +336,11 @@ def refine_band(
         raise ValueError(f"{out} is a trajectory's folder; a band needs a folder of its own")
     ends = []
     for path in (reactant, product):
-        atoms = read(path)  # the last frame, or the one a file@N name picks
+        literal = path.exists()
+        atoms = read(path, do_not_split_by_at_sign=literal)  # last frame, or file@N
         if not isinstance(atoms, Atoms):
             raise ValueError(f"{path.name} names several frames, and an end is one structure")
-        if "@" not in path.name and _several_frames(path):
+        if literal and _several_frames(path):
             print(
                 f"warning: {path.name} holds several frames; band takes the last one",
                 file=sys.stderr,
@@ -375,7 +379,19 @@ def refine_band(
             f"the reactant and the product differ in {len(steps)} separate regions ({changed}), "
             "which run refines as separate events; a band takes one"
         )
-    adapter = load_mlip_adapter(campaign.adapter_for(index), campaign.trajectory(index))
+    if campaign.require_gpu:
+        visible_gpu(environment)
+    trajectory = replace(campaign.trajectory(index), pressure_GPa=pressure_GPa)
+    adapter = load_mlip_adapter(campaign.adapter_for(index), trajectory)
+    preflight = getattr(adapter, "preflight", None)
+    if callable(preflight):
+        preflight(start)
+    else:
+        with adapter.calculator("preflight") as calculator:
+            check = getattr(calculator, "check_state", None)
+            if callable(check):
+                check(start)
+                check(end)
     store = OccurrenceStore(out)
     record, _ = store.register(_BAND, steps[0], detector_config=settings.detector)
     ensure_directory(pathway.parent)
@@ -386,6 +402,9 @@ def refine_band(
         detector_config=settings.detector,
         pressure_GPa=pressure_GPa,
     )
+    for item in (outcome, *(step.outcome for step in outcome.steps)):
+        if item.status == "failed":
+            raise RuntimeError(f"band refinement failed: {item.message}")
     publish_outcome(pathway.parent, _BAND, record.class_id, outcome)
     return pathway, outcome.to_dict()
 

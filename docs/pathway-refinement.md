@@ -247,8 +247,8 @@ the band's `--pressure`. `reactionflow status` lists a campaign's trajectories a
 this folder. The command prints the band's folder, status, barrier, pressure, and message.
 
 A result is never overwritten: a folder that already holds a band, or a trajectory's own folder, is
-refused. An interrupted band has published nothing, and the same command starts it over in its
-folder, as a run does with an interrupted refinement. Other endpoints or bond thresholds are
+refused. An interrupted or failed band has published nothing, and the same command starts it over in
+its folder, as a run does with an interrupted refinement. Other endpoints or bond thresholds are
 refused there.
 
 ## Checking a band

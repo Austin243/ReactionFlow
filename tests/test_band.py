@@ -422,3 +422,117 @@ def test_band_names_its_model_and_pressure_as_check_does(tmp_path, capsys) -> No
         main([*arguments, "--index", "1", "--pressure", "nan"])
     assert "--pressure must be a finite number" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
+
+
+class FailingModel(PairDoubleWell):
+    broken = False
+
+    def calculate(self, *args, **kwargs):
+        if FailingModel.broken:
+            raise RuntimeError("gpu lost")
+        super().calculate(*args, **kwargs)
+
+
+class RequireCharge(PairDoubleWell):
+    def check_state(self, atoms, tol=1e-15):
+        if "charge" not in atoms.info:
+            raise ValueError("charge required")
+        return super().check_state(atoms, tol=tol)
+
+
+class PressureCheckedAdapter:
+    seen_pressure: float | None = None
+
+    def __init__(self, *, trajectory, options):
+        PressureCheckedAdapter.seen_pressure = trajectory.pressure_GPa
+        if options.get("reject_pressure") and trajectory.pressure_GPa is not None:
+            raise ValueError("pressure requires float64")
+
+    def start(self, atoms):
+        raise NotImplementedError
+
+    def restore(self, snapshot):
+        raise NotImplementedError
+
+    def preflight(self, atoms):
+        if "charge" not in atoms.info:
+            raise ValueError("missing charge in preflight")
+
+    @contextmanager
+    def calculator(self, _stage):
+        yield PairDoubleWell()
+
+
+def create_pressure_checked_adapter(*, trajectory, options):
+    return PressureCheckedAdapter(trajectory=trajectory, options=options)
+
+
+def test_band_enforces_gpu_pressure_preflight_and_does_not_publish_failed(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    structures = ends(tmp_path, pair(0.6), pair(1.6))
+
+    # require_gpu refuses before loading the model or creating the output folder.
+    gpu_path = Path(campaign(tmp_path, None, run_config().to_dict()))
+    gpu_data = json.loads(gpu_path.read_text())
+    gpu_data["require_gpu"] = True
+    gpu_path.write_text(json.dumps(gpu_data))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    with pytest.raises(RuntimeError, match="CUDA_VISIBLE_DEVICES"):
+        main(["band", str(gpu_path), *structures, "--out", str(tmp_path / "gpu-out")])
+    assert not (tmp_path / "gpu-out").exists()
+
+    # --pressure reaches the adapter, and preflight failures stop before creating --out.
+    adapter_path = Path(campaign(tmp_path, None, run_config().to_dict()))
+    adapter_data = json.loads(adapter_path.read_text())
+    adapter_data["adapter_profiles"]["model"] = {
+        "factory": f"{__name__}:create_pressure_checked_adapter",
+        "options": {"reject_pressure": True},
+    }
+    adapter_path.write_text(json.dumps(adapter_data))
+    p_out = tmp_path / "p-out"
+    with pytest.raises(ValueError, match="pressure requires float64"):
+        main(["band", str(adapter_path), *structures, "--pressure", "5", "--out", str(p_out)])
+    assert PressureCheckedAdapter.seen_pressure == 5.0
+    assert not p_out.exists()
+
+    adapter_data["adapter_profiles"]["model"]["options"] = {}
+    adapter_path.write_text(json.dumps(adapter_data))
+    with pytest.raises(ValueError, match="missing charge in preflight"):
+        main(["band", str(adapter_path), *structures, "--out", str(tmp_path / "preflight-out")])
+    assert not (tmp_path / "preflight-out").exists()
+
+    # Calculator check_state failures (e.g. missing charge/spin) also stop before creating --out.
+    charge_path = campaign(tmp_path, f"{__name__}:RequireCharge", run_config().to_dict())
+    with pytest.raises(ValueError, match="charge required"):
+        main(["band", charge_path, *structures, "--out", str(tmp_path / "charge-out")])
+    assert not (tmp_path / "charge-out").exists()
+
+    # An unexpected model failure during refinement is not published as a permanent failed band.
+    fail_path = campaign(tmp_path, f"{__name__}:FailingModel", run_config().to_dict())
+    fail_out = tmp_path / "fail-out"
+    monkeypatch.setattr(FailingModel, "broken", True)
+    with pytest.raises(RuntimeError, match="gpu lost"):
+        main(["band", fail_path, *structures, "--out", str(fail_out)])
+    assert not (fail_out / "pathways/band").exists()
+    monkeypatch.setattr(FailingModel, "broken", False)
+    printed = band(capsys, fail_path, *structures, "--out", fail_out)
+    assert printed["status"] == "saddle_validated"
+
+
+def test_band_refuses_file_out_early_and_warns_on_literal_at_filename(tmp_path, capsys) -> None:
+    structures = ends(tmp_path, pair(0.6), pair(1.6))
+    existing = tmp_path / "not-a-folder"
+    existing.write_text("file")
+    path = campaign(tmp_path, None, run_config().to_dict())
+    with pytest.raises(FileExistsError, match="not a folder"):
+        main(["band", path, *structures, "--out", str(existing)])
+
+    run_path = campaign(tmp_path, "test_run:PairDoubleWell", run_config().to_dict())
+    at_file = tmp_path / "pair@300K.traj"
+    write(at_file, [pair(1.6), pair(0.6)])
+    out = tmp_path / "at-out"
+    assert main(["band", run_path, str(at_file), structures[1], "--out", str(out)]) == 0
+    captured = capsys.readouterr()
+    assert "warning: pair@300K.traj holds several frames; band takes the last one" in captured.err
+    assert json.loads(captured.out)["status"] == "saddle_validated"
