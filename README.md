@@ -3,17 +3,17 @@
   <img alt="ReactionFlow banner with its two modes on model energy landscapes. In MD a trajectory crosses a barrier, the bond change is detected, and the refined path runs over the saddle. In EON mode, saddle searches and kinetic Monte Carlo steps lead from the starting well to the deepest one" src="docs/figures/overview-light.svg" width="100%">
 </picture>
 
-ReactionFlow finds reactions in molecular dynamics and computes their pathways. It watches the
-bonds while a trajectory runs. When a bond forms or breaks and stays that way, the trajectory
-pauses at an exact checkpoint, ReactionFlow refines the minimum-energy path of that change with
-NEB and climbing-image NEB, and the trajectory continues from the same state. A barrier is
-recorded only when the band's highest image is a validated saddle, with one negative-curvature mode
-that leads to both ends. The dynamics and the refinement use the same machine-learned
-interatomic potential (MLIP), from one of four built-in model families or any ASE calculator.
+ReactionFlow finds reactions in molecular dynamics and computes their pathways. As a trajectory
+runs, ReactionFlow watches its bonds; when a bond forms or breaks and persists, the trajectory
+pauses at an exact checkpoint, refines the minimum-energy path with NEB and climbing-image NEB,
+and resumes from the same state. A barrier is recorded only when the band's highest image is a
+validated saddle with one negative-curvature mode connecting both ends. Dynamics and refinement
+use the same machine-learned interatomic potential (MLIP), from four built-in model families or
+any ASE calculator.
 
-For reactions too rare to see in MD, ReactionFlow can instead run adaptive kinetic Monte Carlo
-with EON, which searches for the saddles out of each state and steps between states by their
-harmonic transition-state rates.
+For reactions too rare to observe in MD, ReactionFlow also runs adaptive kinetic Monte Carlo
+with EON, searching for saddles out of each state and stepping between states by their harmonic
+transition-state rates.
 
 ## Install
 
@@ -52,43 +52,32 @@ reactionflow run campaign.json                  # run the trajectory; rerun the 
 reactionflow status campaign.json               # trajectories, reaction classes, and barriers
 ```
 
-A campaign is one JSON file with the starting structure, the models, and a list of trajectories
-with their temperature, pressure, length, and seed. `init` asks for each of these. Answer "no" when
-it asks about GPUs to run on a CPU. A campaign with several trajectories runs one of them with
-`run --index N`, or all of them under Slurm with `srun reactionflow run campaign.json`, one task
-and one GPU per trajectory. The [campaign guide](docs/campaigns.md) describes the file, and
-[pathway refinement](docs/pathway-refinement.md) lists the refinement settings.
+A campaign is a single JSON file specifying the starting structure, model profiles, and
+trajectories (`temperature_K`, `pressure_GPa`, length, and seed). Run one trajectory locally with
+`run --index N`, or run an array under Slurm with `srun reactionflow run campaign.json` (one task
+and GPU per trajectory; answer "no" to GPUs in `init` for CPU runs). Setting `pressure_GPa` to a
+number runs NPT and refines enthalpy barriers with variable-cell SSNEB; `null` runs NVT with
+ordinary NEB.
 
-By default a trajectory pauses for each reaction and refines it before MD goes on. With
-`"refine_after_md": true` in the campaign, MD runs to its last step without pausing, and the events
-wait in a queue until then ([when barriers are refined](docs/campaigns.md#when-barriers-are-refined)).
+Each trajectory stores its frames, detected occurrences, refinements, and `reactions.sqlite3`
+index under `output_root/<trajectory-id>/`. Published results are never overwritten, and
+resubmitted jobs resume from the last exact checkpoint. Set `"refine_after_md": true` to queue
+events until MD finishes ([when barriers are refined](docs/campaigns.md#when-barriers-are-refined));
+individual refinements stop after `max_hours_per_barrier` hours (default 4, recording `time_limit`)
+so one slow band cannot stall a trajectory
+([time limit per barrier](docs/campaigns.md#time-limit-per-barrier)).
 
-Three more commands work on finished output. `reactionflow scan` replays the saved frames through
-bond detection, with the run's settings or new ones, and tabulates every bond change and species
-([offline scan](docs/offline-scan.md)). `reactionflow check campaign.json band.traj` tests whether
-the highest image of any band, from ReactionFlow or another code, is a saddle between its ends. It
-reports the band's residual forces and does not require them to be small, so a barrier from another
-code's band means what it says only for relaxed ends and a stationary highest image.
-`reactionflow export-electrace <pathway> --out <folder>` lays out a band as VASP frame folders and
-an [ElecTrace](https://github.com/Austin243/ElecTrace) configuration, to follow charges, critical
-points and bonds along it
-([electronic analysis](docs/pathway-refinement.md#electronic-analysis-with-electrace)).
+Additional commands for standalone refinement and analysis:
 
-`reactionflow band campaign.json reactant.extxyz product.extxyz --pressure 25 --out <folder>`
-refines one known step without MD. The step goes through the same endpoint relaxation, band, and
-saddle check as an event of `run`, at the pressure given, so a step found at one pressure can be
-refined at others ([refining a known step](docs/pathway-refinement.md#refining-a-known-step)).
-
-A number for `pressure_GPa` runs NPT, and the pathway is then refined with variable-cell SSNEB and
-gives an enthalpy barrier. `null` runs NVT with ordinary NEB. Each trajectory writes its frames,
-every detected occurrence, every refinement with its band and saddle check, and a
-`reactions.sqlite3` index under `output_root/<trajectory-id>/`. Published events and refinements are
-never overwritten, though a rerun of `scan` or `check` replaces its own tables or verdict, and a
-resubmitted job continues each unfinished trajectory from its last checkpoint.
-
-Refining one event stops after `max_hours_per_barrier` hours, 4 by default, and records
-`time_limit` with no barrier, so that one slow band cannot hold up a trajectory for days
-([time limit per barrier](docs/campaigns.md#time-limit-per-barrier)). MD has no time limit.
+- **`reactionflow band`** — refine one known reactant–product pair without MD at any chosen
+  `--pressure` ([refining a known step](docs/pathway-refinement.md#refining-a-known-step)).
+- **`reactionflow check`** — run the saddle curvature and connectivity check on any band from
+  ReactionFlow or another code and report residual forces ([CLI reference](docs/cli.md)).
+- **`reactionflow scan`** — replay saved frames offline through bond detection with the run's
+  settings or new ones to tabulate bond changes and species ([offline scan](docs/offline-scan.md)).
+- **`reactionflow export-electrace`** — export a refined band as VASP frame folders and an
+  [ElecTrace](https://github.com/Austin243/ElecTrace) configuration for electronic-structure
+  analysis ([electronic analysis](docs/pathway-refinement.md#electronic-analysis-with-electrace)).
 
 ## Models
 
@@ -132,19 +121,13 @@ With `"guide": {"form": ["C-N"], "break": ["C-H"]}`, each search pushes one pair
 element types together or apart instead of moving atoms at random, and pairs can also be named by
 atom ID. See the [EON guide](docs/eon-search.md).
 
-## How it works
-
-[How ReactionFlow works](docs/how-it-works.md) walks through bond detection, pathway refinement
-and its outcomes, reaction classes, EON searches and kinetic Monte Carlo, constant pressure, exact
-restart, and running on a cluster, with figures made from ReactionFlow's own output.
-
 ## Documentation
 
-- [How ReactionFlow works](docs/how-it-works.md)
-- [Command-line reference](docs/cli.md), with every command and option
-- [Campaigns](docs/campaigns.md), with the file format, several models in one campaign, Slurm, and
-  status
-- [Models](docs/models.md), with every backend, its options, and its environment
+- [How ReactionFlow works](docs/how-it-works.md) — walkthrough of bond detection, pathway
+  refinement, reaction classes, EON aKMC, constant pressure, exact restart, and cluster execution
+- [Command-line reference](docs/cli.md) — every command and option
+- [Campaigns](docs/campaigns.md) — file format, multi-model campaigns, Slurm, and status
+- [Models](docs/models.md) — built-in backends, options, and environments
 - [EON mode](docs/eon-search.md)
 - [Bond detection](docs/bond-detection.md)
 - [Candidate tracking](docs/candidate-tracking.md)

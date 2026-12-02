@@ -7,8 +7,8 @@ type: software
 authors:
   - family-names: Ellis
     given-names: Austin
-version: 0.1.0
-date-released: 2026-10-03
+version: 0.2.0
+date-released: 2026-12-01
 license: BSD-3-Clause
 abstract: >-
   ReactionFlow finds reactions in molecular dynamics and computes their pathways.
